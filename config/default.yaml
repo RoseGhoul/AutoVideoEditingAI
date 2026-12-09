@@ -6,7 +6,27 @@ workspace:
   samples_subdir: "samples"
   logs_subdir: "logs"
   exports_subdir: "exports"
+  cache_subdir: "cache"
   min_free_gb_warning: 25.0
+
+ffmpeg:
+  # Leave blank to auto-detect on PATH / WinGet Links, or provide full executable paths.
+  ffmpeg_executable: ""
+  ffprobe_executable: ""
+  timeout_seconds: 600
+
+preprocessing:
+  analysis_sample_rate: 16000
+  # VFR policy: "warn" (detect and warn, non-destructive) or "conform" (write CFR copy to workspace/cache)
+  vfr_policy: "warn"
+  vfr_packet_sample_seconds: 30
+  vfr_header_mismatch_pct: 0.5
+  vfr_jitter_threshold_pct: 1.5
+  # Files <= this size get full SHA-256; larger VODs use fast head+mid+tail sampled SHA-256
+  full_hash_max_mb: 256
+  audio_chunk_seconds: 30
+  # Optional explicit track role overrides (1-based audio track index -> role name)
+  track_role_overrides: {}
 
 resolve:
   # Leave blank to auto-detect standard Windows paths, or specify custom drive/folder paths.

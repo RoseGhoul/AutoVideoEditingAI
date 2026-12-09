@@ -16,6 +16,7 @@ class WorkspaceConfig(BaseModel):
     samples_subdir: str = "samples"
     logs_subdir: str = "logs"
     exports_subdir: str = "exports"
+    cache_subdir: str = "cache"
     min_free_gb_warning: float = Field(default=25.0, ge=0.0)
 
     def resolve_root(self, project_root: Path) -> Path:
@@ -30,6 +31,61 @@ class WorkspaceConfig(BaseModel):
 
     def exports_dir(self, project_root: Path) -> Path:
         return self.resolve_root(project_root) / self.exports_subdir
+
+    def cache_dir(self, project_root: Path) -> Path:
+        return self.resolve_root(project_root) / self.cache_subdir
+
+
+def _find_binary(configured: str, binary_name: str) -> Path | None:
+    """Locate an executable via explicit config, PATH, or common Windows package locations."""
+    if configured:
+        return Path(configured)
+    on_path = shutil.which(binary_name)
+    if on_path:
+        return Path(on_path)
+
+    exe_name = binary_name if binary_name.lower().endswith(".exe") else f"{binary_name}.exe"
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    candidates: list[Path] = []
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "Microsoft" / "WinGet" / "Links" / exe_name)
+        winget_pkgs = Path(local_app_data) / "Microsoft" / "WinGet" / "Packages"
+        if winget_pkgs.is_dir():
+            for match in winget_pkgs.glob(f"*FFmpeg*/**/bin/{exe_name}"):
+                candidates.append(match)
+    candidates.extend(
+        [
+            Path(r"C:\ProgramData\chocolatey\bin") / exe_name,
+            Path(r"C:\ffmpeg\bin") / exe_name,
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+class FfmpegConfig(BaseModel):
+    ffmpeg_executable: str = ""
+    ffprobe_executable: str = ""
+    timeout_seconds: int = Field(default=600, ge=10, le=7200)
+
+    def resolved_paths(self) -> dict[str, Path | None]:
+        return {
+            "ffmpeg_executable": _find_binary(self.ffmpeg_executable, "ffmpeg"),
+            "ffprobe_executable": _find_binary(self.ffprobe_executable, "ffprobe"),
+        }
+
+
+class PreprocessingConfig(BaseModel):
+    analysis_sample_rate: int = Field(default=16000, ge=8000, le=96000)
+    vfr_policy: Literal["warn", "conform"] = "warn"
+    vfr_packet_sample_seconds: int = Field(default=30, ge=5, le=300)
+    vfr_header_mismatch_pct: float = Field(default=0.5, ge=0.05, le=50.0)
+    vfr_jitter_threshold_pct: float = Field(default=1.5, ge=0.1, le=50.0)
+    full_hash_max_mb: int = Field(default=256, ge=1, le=10240)
+    audio_chunk_seconds: int = Field(default=30, ge=5, le=300)
+    track_role_overrides: dict[int, str] = Field(default_factory=dict)
 
 
 class ResolveConfig(BaseModel):
@@ -104,6 +160,8 @@ class PrivacyConfig(BaseModel):
 
 class AppConfig(BaseModel):
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
+    ffmpeg: FfmpegConfig = Field(default_factory=FfmpegConfig)
+    preprocessing: PreprocessingConfig = Field(default_factory=PreprocessingConfig)
     resolve: ResolveConfig = Field(default_factory=ResolveConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     privacy: PrivacyConfig = Field(default_factory=PrivacyConfig)
@@ -174,9 +232,21 @@ def load_config(
     source_env = dict(os.environ) if env is None else dict(env)
     merged_env.update(source_env)
 
-    env_overrides: dict[str, Any] = {"workspace": {}, "resolve": {}, "logging": {}}
+    env_overrides: dict[str, Any] = {
+        "workspace": {},
+        "ffmpeg": {},
+        "preprocessing": {},
+        "resolve": {},
+        "logging": {},
+    }
     if merged_env.get("AVE_WORKSPACE_DIR"):
         env_overrides["workspace"]["root_dir"] = merged_env["AVE_WORKSPACE_DIR"]
+    if merged_env.get("AVE_FFMPEG_EXE"):
+        env_overrides["ffmpeg"]["ffmpeg_executable"] = merged_env["AVE_FFMPEG_EXE"]
+    if merged_env.get("AVE_FFPROBE_EXE"):
+        env_overrides["ffmpeg"]["ffprobe_executable"] = merged_env["AVE_FFPROBE_EXE"]
+    if merged_env.get("AVE_VFR_POLICY"):
+        env_overrides["preprocessing"]["vfr_policy"] = merged_env["AVE_VFR_POLICY"].lower()
     if merged_env.get("AVE_RESOLVE_INSTALL_DIR"):
         env_overrides["resolve"]["install_dir"] = merged_env["AVE_RESOLVE_INSTALL_DIR"]
     if merged_env.get("AVE_RESOLVE_SCRIPT_API"):
