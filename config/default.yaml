@@ -7,6 +7,7 @@ workspace:
   logs_subdir: "logs"
   exports_subdir: "exports"
   cache_subdir: "cache"
+  models_subdir: "models"
   min_free_gb_warning: 25.0
 
 ffmpeg:
@@ -27,6 +28,27 @@ preprocessing:
   audio_chunk_seconds: 30
   # Optional explicit track role overrides (1-based audio track index -> role name)
   track_role_overrides: {}
+
+transcription:
+  # Recommended for RTX 3050 6GB: "small" (fast, ~1GB VRAM) or "medium" (~2.5GB VRAM) or "large-v3-turbo" (int8)
+  model_size: "small"
+  # "auto" selects CUDA when free VRAM >= min_cuda_free_vram_mb, otherwise falls back to CPU
+  device: "auto"
+  # "auto" picks float16/int8_float16 on CUDA and int8 on CPU
+  compute_type: "auto"
+  min_cuda_free_vram_mb: 1800
+  cpu_threads: 8
+  # "auto" enables multilingual auto-detection; or set ISO code like "en", "hi"
+  language: "auto"
+  beam_size: 5
+  word_timestamps: true
+  vad_filter: true
+  vad_threshold: 0.5
+  vad_min_speech_duration_ms: 250
+  vad_min_silence_duration_ms: 500
+  vad_speech_pad_ms: 200
+  # Keep false for mixed-language commentary where topic/language switches frequently
+  condition_on_previous_text: true
 
 resolve:
   # Leave blank to auto-detect standard Windows paths, or specify custom drive/folder paths.

@@ -17,6 +17,7 @@ class WorkspaceConfig(BaseModel):
     logs_subdir: str = "logs"
     exports_subdir: str = "exports"
     cache_subdir: str = "cache"
+    models_subdir: str = "models"
     min_free_gb_warning: float = Field(default=25.0, ge=0.0)
 
     def resolve_root(self, project_root: Path) -> Path:
@@ -34,6 +35,9 @@ class WorkspaceConfig(BaseModel):
 
     def cache_dir(self, project_root: Path) -> Path:
         return self.resolve_root(project_root) / self.cache_subdir
+
+    def models_dir(self, project_root: Path) -> Path:
+        return self.resolve_root(project_root) / self.models_subdir
 
 
 def _find_binary(configured: str, binary_name: str) -> Path | None:
@@ -158,10 +162,28 @@ class PrivacyConfig(BaseModel):
     ] = "local_only"
 
 
+class TranscriptionConfig(BaseModel):
+    model_size: str = "small"
+    device: Literal["auto", "cuda", "cpu"] = "auto"
+    compute_type: str = "auto"
+    min_cuda_free_vram_mb: int = Field(default=1800, ge=512, le=24576)
+    cpu_threads: int = Field(default=8, ge=1, le=64)
+    language: str = "auto"
+    beam_size: int = Field(default=5, ge=1, le=10)
+    word_timestamps: bool = True
+    vad_filter: bool = True
+    vad_threshold: float = Field(default=0.5, ge=0.05, le=0.95)
+    vad_min_speech_duration_ms: int = Field(default=250, ge=50, le=5000)
+    vad_min_silence_duration_ms: int = Field(default=500, ge=100, le=10000)
+    vad_speech_pad_ms: int = Field(default=200, ge=0, le=2000)
+    condition_on_previous_text: bool = True
+
+
 class AppConfig(BaseModel):
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     ffmpeg: FfmpegConfig = Field(default_factory=FfmpegConfig)
     preprocessing: PreprocessingConfig = Field(default_factory=PreprocessingConfig)
+    transcription: TranscriptionConfig = Field(default_factory=TranscriptionConfig)
     resolve: ResolveConfig = Field(default_factory=ResolveConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     privacy: PrivacyConfig = Field(default_factory=PrivacyConfig)
@@ -236,6 +258,7 @@ def load_config(
         "workspace": {},
         "ffmpeg": {},
         "preprocessing": {},
+        "transcription": {},
         "resolve": {},
         "logging": {},
     }
@@ -247,6 +270,10 @@ def load_config(
         env_overrides["ffmpeg"]["ffprobe_executable"] = merged_env["AVE_FFPROBE_EXE"]
     if merged_env.get("AVE_VFR_POLICY"):
         env_overrides["preprocessing"]["vfr_policy"] = merged_env["AVE_VFR_POLICY"].lower()
+    if merged_env.get("AVE_WHISPER_MODEL"):
+        env_overrides["transcription"]["model_size"] = merged_env["AVE_WHISPER_MODEL"]
+    if merged_env.get("AVE_WHISPER_DEVICE"):
+        env_overrides["transcription"]["device"] = merged_env["AVE_WHISPER_DEVICE"].lower()
     if merged_env.get("AVE_RESOLVE_INSTALL_DIR"):
         env_overrides["resolve"]["install_dir"] = merged_env["AVE_RESOLVE_INSTALL_DIR"]
     if merged_env.get("AVE_RESOLVE_SCRIPT_API"):

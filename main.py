@@ -8,13 +8,33 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from agents.transcript_analyst.benchmark import benchmark_whisper_hardware
+from agents.transcript_analyst.pipeline import transcribe_media
 from core.config import check_disk_space, get_project_root, load_config
 from core.logging_utils import setup_logging
+from core.resource_manager import ctranslate2_cuda_available, query_nvidia_gpu
 from integrations.davinci.bridge import ResolveBridgeClient, ResolveBridgeError
 from integrations.ffmpeg.probe import FfmpegError, get_binary_version
 from preprocessing.audio_classifier import VALID_AUDIO_ROLES
 from preprocessing.pipeline import ingest_media
 from schemas.phase0 import ClipRange
+
+
+def parse_track_indices_arg(raw: str | None) -> list[int] | None:
+    """Parse `--tracks '2,3'` into sorted positive 1-based audio track indices."""
+    if not raw or not raw.strip():
+        return None
+    indices: list[int] = []
+    for token in raw.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        idx = int(part)
+        if idx < 1:
+            raise ValueError(f"Track index must be >= 1, got {idx}.")
+        if idx not in indices:
+            indices.append(idx)
+    return sorted(indices) or None
 
 
 def parse_track_roles_arg(raw: str | None) -> dict[int, str]:
@@ -88,12 +108,17 @@ def cmd_check_env(args: argparse.Namespace) -> int:
             "version": version,
         }
 
+    gpu_info = query_nvidia_gpu()
+    ct2_cuda = ctranslate2_cuda_available()
+
     summary = {
         "project_root": str(root),
         "core_python_version": sys.version.split()[0],
         "core_python_executable": sys.executable,
         "workspace_root": str(workspace_root),
         "disk_space": disk.model_dump(),
+        "gpu": gpu_info.model_dump(),
+        "ctranslate2_cuda_ready": ct2_cuda,
         "ffmpeg_paths": ffmpeg_summary,
         "resolve_paths": {
             key: {"path": str(val) if val else None, "exists": bool(val and val.exists())}
@@ -129,6 +154,14 @@ def cmd_check_env(args: argparse.Namespace) -> int:
             f"Disk Free     : {disk.free_gb} GB / {disk.total_gb} GB"
             + (" [LOW SPACE WARNING]" if disk.is_low_space else "")
         )
+        if gpu_info.available:
+            print(
+                f"GPU           : {gpu_info.name} ({gpu_info.free_vram_mb} MiB free / "
+                f"{gpu_info.total_vram_mb} MiB total, CTranslate2 CUDA={'OK' if ct2_cuda else 'NO'}, "
+                f"ResolveOpen={gpu_info.resolve_running})"
+            )
+        else:
+            print(f"GPU           : Not detected (CTranslate2 CUDA={'OK' if ct2_cuda else 'NO'})")
         print("FFmpeg Tools  :")
         for key, info in summary["ffmpeg_paths"].items():
             status = "OK" if info["exists"] else "MISSING"
@@ -305,10 +338,146 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_transcribe(args: argparse.Namespace) -> int:
+    root = get_project_root()
+    config = load_config(project_root=root)
+    logger = setup_logging(config, root)
+
+    video_path = Path(args.video)
+    if not video_path.is_absolute():
+        video_path = (root / video_path).resolve()
+    if not video_path.is_file():
+        logger.error("Input video not found: %s", video_path)
+        return 2
+
+    try:
+        overrides = parse_track_roles_arg(args.track_roles)
+        track_indices = parse_track_indices_arg(args.tracks)
+    except ValueError as exc:
+        logger.error("Invalid argument: %s", exc)
+        return 2
+
+    try:
+        manifest = transcribe_media(
+            source_path=video_path,
+            config=config,
+            project_root=root,
+            model_size=args.model,
+            device=args.device,
+            compute_type=args.compute_type,
+            language=args.language,
+            track_indices=track_indices,
+            track_role_overrides=overrides or None,
+            force=args.force,
+        )
+    except Exception as exc:
+        logger.error("Phase 2 transcription failed: %s", exc)
+        return 1
+
+    if args.json:
+        print(manifest.model_dump_json(indent=2))
+        return 0
+
+    print("=== Phase 2 Transcription Result ===")
+    print(f"Media ID        : {manifest.media_id} (cache_hit={manifest.cache_hit})")
+    print(
+        f"Model / Device  : {manifest.model_size} | device={manifest.resolved_device} "
+        f"(requested={manifest.requested_device}, compute={manifest.compute_type})"
+    )
+    print(f"Device Reason   : {manifest.device_reason}")
+    print(f"Tracks Analyzed : {manifest.transcribed_track_indices}")
+    print(
+        f"Summary         : {len(manifest.merged_segments)} segments | {manifest.total_words} words | "
+        f"{manifest.total_speech_seconds:.2f}s VAD speech | elapsed={manifest.total_elapsed_seconds:.2f}s"
+    )
+    for tr in manifest.tracks:
+        print(
+            f"  - A{tr.audio_track_index} [{tr.speaker_label}/{tr.track_role}]: "
+            f"lang={tr.detected_language or 'n/a'} ({tr.language_probability:.2f}) | "
+            f"vad_speech={tr.vad.speech_seconds:.2f}s ({tr.vad.speech_ratio * 100:.1f}%, "
+            f"{len(tr.vad.speech_intervals)} intervals, {len(tr.vad.silence_intervals)} silences) | "
+            f"segs={len(tr.segments)}, words={tr.word_count}, elapsed={tr.elapsed_seconds:.2f}s (RTF={tr.realtime_factor:.3f})"
+        )
+    if manifest.merged_segments:
+        print("Transcript Preview (first 10 segments):")
+        for seg in manifest.merged_segments[:10]:
+            print(
+                f"  [{seg.segment_id}] {seg.start:7.2f}s–{seg.end:7.2f}s "
+                f"[{seg.speaker_label}]: {seg.text}"
+            )
+    print(f"Manifest Cached : {Path(manifest.cache_dir) / 'transcript_manifest.json'}")
+    if manifest.warnings:
+        print("Warnings:")
+        for w in manifest.warnings:
+            print(f"  - {w}")
+    return 0
+
+
+def cmd_benchmark_whisper(args: argparse.Namespace) -> int:
+    root = get_project_root()
+    config = load_config(project_root=root)
+    logger = setup_logging(config, root)
+
+    video_path = Path(args.video)
+    if not video_path.is_absolute():
+        video_path = (root / video_path).resolve()
+    if not video_path.is_file():
+        logger.error("Input video not found: %s", video_path)
+        return 2
+
+    manifest_p1 = ingest_media(source_path=video_path, config=config, project_root=root, force=False)
+    active_tracks = [t for t in manifest_p1.extracted_audio_tracks if t.enabled_for_transcription]
+    if not active_tracks:
+        active_tracks = manifest_p1.extracted_audio_tracks[:1]
+    if not active_tracks:
+        logger.error("No audio tracks found in video for benchmarking.")
+        return 1
+
+    wav_path = Path(active_tracks[0].analysis_wav_path)
+    models = [m.strip() for m in args.models.split(",") if m.strip()]
+    devices = [d.strip().lower() for d in args.devices.split(",") if d.strip()]
+
+    report = benchmark_whisper_hardware(
+        wav_path=wav_path,
+        config=config,
+        project_root=root,
+        models=models,
+        devices=devices,
+    )
+
+    exports_dir = config.workspace.exports_dir(root)
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    out_path = (
+        Path(args.save_report).resolve()
+        if args.save_report
+        else exports_dir / f"whisper_benchmark_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    )
+    out_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+
+    print("=== Phase 2 Whisper Hardware Benchmark ===")
+    print(f"GPU             : {report.gpu_name or 'None'}")
+    print(f"Audio Sample    : {report.sample_wav_path} ({report.audio_duration_seconds:.2f}s)")
+    for row in report.results:
+        if row.success:
+            print(
+                f"  - model={row.model_size:14s} | req={row.requested_device:4s} -> "
+                f"{row.resolved_device:4s} ({row.compute_type:12s}) | "
+                f"load={row.load_seconds:5.2f}s | infer={row.transcribe_seconds:5.2f}s | "
+                f"speedup={row.speedup_vs_realtime:6.2f}x | segs={row.segments_found} | "
+                f"vram_used={row.vram_before_mb}->{row.vram_after_mb} MiB"
+            )
+        else:
+            print(
+                f"  - model={row.model_size:14s} | req={row.requested_device:4s} | FAILED: {row.error}"
+            )
+    print(f"Benchmark Saved : {out_path}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ave",
-        description="Auto Video Editing AI — CLI (Phases 0–1)",
+        description="Auto Video Editing AI — CLI (Phases 0–2)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -347,6 +516,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest.add_argument("--force", action="store_true", help="Bypass cache and re-run ingestion")
     p_ingest.add_argument("--json", action="store_true", help="Print full MediaAssetManifest as JSON")
     p_ingest.set_defaults(func=cmd_ingest)
+
+    p_tx = sub.add_parser(
+        "transcribe",
+        help="Phase 2: Run Silero VAD and word-level faster-whisper transcription across voice tracks",
+    )
+    p_tx.add_argument("--video", required=True, help="Path to raw video recording")
+    p_tx.add_argument("--model", default=None, help="Whisper model size (e.g., tiny, base, small, medium, large-v3-turbo)")
+    p_tx.add_argument("--device", choices=["auto", "cuda", "cpu"], default=None, help="Compute device")
+    p_tx.add_argument("--compute-type", default=None, help="CTranslate2 compute type (auto, float16, int8_float16, int8)")
+    p_tx.add_argument("--language", default=None, help="Language code ('auto', 'en', 'hi', etc.)")
+    p_tx.add_argument("--tracks", default=None, help="Optional comma-separated 1-based audio tracks to transcribe (e.g., '2,3')")
+    p_tx.add_argument("--track-roles", default=None, help="Optional Phase 1 track role overrides")
+    p_tx.add_argument("--force", action="store_true", help="Bypass transcript cache and re-run")
+    p_tx.add_argument("--json", action="store_true", help="Print full TranscriptManifest as JSON")
+    p_tx.set_defaults(func=cmd_transcribe)
+
+    p_bench = sub.add_parser(
+        "benchmark-whisper",
+        help="Phase 2: Benchmark faster-whisper models on local GPU (CUDA) vs CPU",
+    )
+    p_bench.add_argument("--video", required=True, help="Path to sample video recording")
+    p_bench.add_argument("--models", default="tiny,small", help="Comma-separated model sizes (default: 'tiny,small')")
+    p_bench.add_argument("--devices", default="cuda,cpu", help="Comma-separated devices (default: 'cuda,cpu')")
+    p_bench.add_argument("--save-report", default=None, help="Optional output JSON report path")
+    p_bench.set_defaults(func=cmd_benchmark_whisper)
 
     return parser
 
