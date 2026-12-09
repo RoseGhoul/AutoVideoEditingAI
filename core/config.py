@@ -221,6 +221,18 @@ class VisualAnalysisConfig(BaseModel):
     )
 
 
+class StoryDirectorConfig(BaseModel):
+    provider: Literal["offline", "ollama", "gemini", "openai", "anthropic"] = "offline"
+    model: str = ""
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_default_model: str = "qwen2.5:3b"
+    openai_base_url: str = "https://api.openai.com/v1"
+    timeout_seconds: int = Field(default=90, ge=5, le=600)
+    chunk_minutes: float = Field(default=10.0, ge=1.0, le=60.0)
+    review_confidence_threshold: float = Field(default=0.52, ge=0.0, le=1.0)
+    temperature: float = Field(default=0.2, ge=0.0, le=1.5)
+
+
 class AppConfig(BaseModel):
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     ffmpeg: FfmpegConfig = Field(default_factory=FfmpegConfig)
@@ -228,6 +240,7 @@ class AppConfig(BaseModel):
     transcription: TranscriptionConfig = Field(default_factory=TranscriptionConfig)
     audio_analysis: AudioAnalysisConfig = Field(default_factory=AudioAnalysisConfig)
     visual_analysis: VisualAnalysisConfig = Field(default_factory=VisualAnalysisConfig)
+    story_director: StoryDirectorConfig = Field(default_factory=StoryDirectorConfig)
     resolve: ResolveConfig = Field(default_factory=ResolveConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     privacy: PrivacyConfig = Field(default_factory=PrivacyConfig)
@@ -303,8 +316,10 @@ def load_config(
         "ffmpeg": {},
         "preprocessing": {},
         "transcription": {},
+        "story_director": {},
         "resolve": {},
         "logging": {},
+        "privacy": {},
     }
     if merged_env.get("AVE_WORKSPACE_DIR"):
         env_overrides["workspace"]["root_dir"] = merged_env["AVE_WORKSPACE_DIR"]
@@ -318,6 +333,14 @@ def load_config(
         env_overrides["transcription"]["model_size"] = merged_env["AVE_WHISPER_MODEL"]
     if merged_env.get("AVE_WHISPER_DEVICE"):
         env_overrides["transcription"]["device"] = merged_env["AVE_WHISPER_DEVICE"].lower()
+    if merged_env.get("AVE_LLM_PROVIDER"):
+        env_overrides["story_director"]["provider"] = merged_env["AVE_LLM_PROVIDER"].lower()
+    if merged_env.get("AVE_LLM_MODEL"):
+        env_overrides["story_director"]["model"] = merged_env["AVE_LLM_MODEL"]
+    if merged_env.get("AVE_OLLAMA_BASE_URL"):
+        env_overrides["story_director"]["ollama_base_url"] = merged_env["AVE_OLLAMA_BASE_URL"]
+    if merged_env.get("AVE_DATA_EGRESS_MODE"):
+        env_overrides["privacy"]["data_egress_mode"] = merged_env["AVE_DATA_EGRESS_MODE"].lower()
     if merged_env.get("AVE_RESOLVE_INSTALL_DIR"):
         env_overrides["resolve"]["install_dir"] = merged_env["AVE_RESOLVE_INSTALL_DIR"]
     if merged_env.get("AVE_RESOLVE_SCRIPT_API"):

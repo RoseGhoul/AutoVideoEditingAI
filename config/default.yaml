@@ -91,6 +91,20 @@ visual_analysis:
     - "generic_gameplay"
     - "fps_hud"
 
+story_director:
+  # "offline" runs the deterministic Story Director with zero API keys.
+  # "ollama" runs a local LLM via Ollama (100% free & local; allowed under local_only privacy).
+  # Cloud options (require transcript_only or transcript_and_keyframes privacy mode): "gemini", "openai", "anthropic"
+  provider: "offline"
+  model: ""
+  ollama_base_url: "http://127.0.0.1:11434"
+  ollama_default_model: "qwen2.5:3b"
+  openai_base_url: "https://api.openai.com/v1"
+  timeout_seconds: 90
+  chunk_minutes: 10.0
+  review_confidence_threshold: 0.52
+  temperature: 0.2
+
 resolve:
   # Leave blank to auto-detect standard Windows paths, or specify custom drive/folder paths.
   install_dir: "C:\\Program Files\\Blackmagic Design\\DaVinci Resolve"

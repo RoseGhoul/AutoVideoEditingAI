@@ -1,4 +1,4 @@
-"""CLI entry point for Auto Video Editing AI (Phase 0)."""
+"""CLI entry point for Auto Video Editing AI (Phases 0–6)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from agents.audio_analyst.pipeline import analyze_audio_intelligence
+from agents.story_director.pipeline import direct_story
 from agents.transcript_analyst.benchmark import benchmark_whisper_hardware
 from agents.transcript_analyst.pipeline import transcribe_media
 from agents.visual_analyst.pipeline import analyze_visual_intelligence
@@ -19,6 +20,7 @@ from core.profile_loader import list_available_profiles
 from core.resource_manager import ctranslate2_cuda_available, query_nvidia_gpu
 from integrations.davinci.bridge import ResolveBridgeClient, ResolveBridgeError
 from integrations.ffmpeg.probe import FfmpegError, get_binary_version
+from integrations.llm.providers import probe_ollama
 from preprocessing.audio_classifier import VALID_AUDIO_ROLES
 from preprocessing.pipeline import ingest_media
 from schemas.phase0 import ClipRange
@@ -114,6 +116,7 @@ def cmd_check_env(args: argparse.Namespace) -> int:
 
     gpu_info = query_nvidia_gpu()
     ct2_cuda = ctranslate2_cuda_available()
+    ollama_status = probe_ollama(config.story_director.ollama_base_url, timeout_seconds=2)
 
     summary = {
         "project_root": str(root),
@@ -127,6 +130,10 @@ def cmd_check_env(args: argparse.Namespace) -> int:
         "resolve_paths": {
             key: {"path": str(val) if val else None, "exists": bool(val and val.exists())}
             for key, val in paths.items()
+        },
+        "story_director": {
+            "configured_provider": config.story_director.provider,
+            "ollama": ollama_status.model_dump(),
         },
         "data_egress_mode": config.privacy.data_egress_mode,
         "live_resolve": None,
@@ -175,6 +182,17 @@ def cmd_check_env(args: argparse.Namespace) -> int:
         for key, info in summary["resolve_paths"].items():
             status = "OK" if info["exists"] else "MISSING"
             print(f"  - {key:18s}: [{status}] {info['path']}")
+        if ollama_status.running:
+            models_str = ", ".join(ollama_status.models[:5]) if ollama_status.models else "none pulled yet"
+            print(
+                f"Local Ollama  : RUNNING ({ollama_status.base_url}) | models=[{models_str}]"
+            )
+        else:
+            print(
+                f"Local Ollama  : NOT RUNNING ({ollama_status.base_url}) — "
+                f"Story Director defaults cleanly to '{config.story_director.provider}'"
+            )
+        print(f"Privacy Mode  : {config.privacy.data_egress_mode}")
         if args.live_resolve and summary["live_resolve"]:
             live = summary["live_resolve"]
             if live.get("connected"):
@@ -691,10 +709,99 @@ def cmd_fuse(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_direct(args: argparse.Namespace) -> int:
+    root = get_project_root()
+    config = load_config(project_root=root)
+    logger = setup_logging(config, root)
+
+    video_path = Path(args.video)
+    if not video_path.is_absolute():
+        video_path = (root / video_path).resolve()
+    if not video_path.is_file():
+        logger.error("Input video not found: %s", video_path)
+        return 2
+
+    try:
+        overrides = parse_track_roles_arg(args.track_roles)
+    except ValueError as exc:
+        logger.error("Invalid --track-roles argument: %s", exc)
+        return 2
+
+    if args.target_duration is not None and args.target_duration <= 0:
+        logger.error("--target-duration must be positive, got %s", args.target_duration)
+        return 2
+
+    try:
+        plan = direct_story(
+            source_path=video_path,
+            config=config,
+            project_root=root,
+            profile_name=args.profile,
+            target_duration_seconds=args.target_duration,
+            user_instruction=args.instruction or "",
+            provider_override=args.provider,
+            model_override=args.model,
+            ocr_enabled=False if args.no_ocr else None,
+            track_role_overrides=overrides or None,
+            force=args.force,
+        )
+    except Exception as exc:
+        logger.error("Phase 6 AI Story Director failed: %s", exc)
+        return 1
+
+    if args.json:
+        print(plan.model_dump_json(indent=2))
+        return 0
+
+    provider_info = (
+        f"{plan.llm_provider}/{plan.llm_model}"
+        if plan.llm_provider
+        else "deterministic_offline"
+    )
+    print("=== Phase 6 AI Story Director Plan ===")
+    print(f"Media ID        : {plan.media_id} (cache_hit={plan.cache_hit})")
+    print(
+        f"Profile / Mode  : {plan.profile_name} ({plan.pacing_style}) | "
+        f"mode={plan.director_mode} ({provider_info})"
+    )
+    print(
+        f"Duration Budget : planned={plan.planned_output_duration_seconds:.1f}s / "
+        f"source={plan.source_duration_seconds:.1f}s ({plan.compression_ratio * 100:.1f}%)"
+        + (f" | target={plan.target_duration_seconds:.1f}s" if plan.target_duration_seconds else "")
+    )
+    print(
+        f"Decisions       : keep={plan.kept_count}, shorten={plan.shortened_count}, "
+        f"remove={plan.removed_count}, review={plan.review_count} | "
+        f"cuts/min={plan.estimated_cuts_per_minute:.1f} (within_budget={plan.pacing_within_budget}) | "
+        f"chunks={len(plan.chunk_summaries)} | elapsed={plan.elapsed_seconds:.2f}s"
+    )
+    print(f"Vision          : {plan.narrative_summary}")
+    if plan.decisions:
+        print("Editorial Decisions (chronological):")
+        for dec in plan.decisions[:20]:
+            prot = " [DO_NOT_FRAGMENT]" if dec.do_not_fragment else ""
+            ord_str = f"#{dec.target_order:02d}" if dec.target_order > 0 else " --"
+            print(
+                f"  [{dec.decision_id}->{dec.source_ref_id}] {ord_str} {dec.decision.upper():7s} "
+                f"({dec.beat_role:11s}) {dec.start_seconds:6.2f}s–{dec.end_seconds:6.2f}s "
+                f"({dec.planned_duration_seconds:5.1f}s) | prio={dec.priority_score:.2f} "
+                f"conf={dec.confidence:.2f}{prot}"
+            )
+            print(f"      why: {dec.reason}")
+            if dec.transcript_excerpt:
+                print(f"      txt: {dec.transcript_excerpt[:140]}")
+    print(f"Plan Cached     : {Path(plan.cache_dir) / f'editorial_plan_{plan.profile_name}.json'}")
+    if plan.warnings:
+        print("Warnings:")
+        for w in plan.warnings:
+            print(f"  - {w}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ave",
-        description="Auto Video Editing AI — CLI (Phases 0–5)",
+        description="Auto Video Editing AI — CLI (Phases 0–6)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -806,6 +913,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_fuse.add_argument("--force", action="store_true", help="Bypass Phase 5 cache and re-run fusion")
     p_fuse.add_argument("--json", action="store_true", help="Print full MultimodalFusionManifest as JSON")
     p_fuse.set_defaults(func=cmd_fuse)
+
+    p_dir = sub.add_parser(
+        "direct",
+        help="Phase 6: Generate a structured AI Story Director editorial plan (offline, local Ollama, or cloud LLM)",
+    )
+    p_dir.add_argument("--video", required=True, help="Path to raw video recording")
+    p_dir.add_argument(
+        "--profile",
+        default="gameplay",
+        help=f"Editing profile name or YAML path (available: {', '.join(list_available_profiles(get_project_root()))})",
+    )
+    p_dir.add_argument(
+        "--target-duration",
+        type=float,
+        default=None,
+        help="Optional target output duration in seconds (e.g., 45 or 600)",
+    )
+    p_dir.add_argument(
+        "--provider",
+        choices=["offline", "ollama", "gemini", "openai", "anthropic"],
+        default=None,
+        help="Override Story Director provider (default from config: offline)",
+    )
+    p_dir.add_argument(
+        "--model",
+        default=None,
+        help="Optional model name override (e.g., qwen2.5:3b, gemini-2.5-flash)",
+    )
+    p_dir.add_argument(
+        "--instruction",
+        default="",
+        help="Optional natural-language editing note (e.g., 'Focus on boss fights and funny reactions')",
+    )
+    p_dir.add_argument("--no-ocr", action="store_true", help="Disable RapidOCR if Phase 4 has not run yet")
+    p_dir.add_argument("--track-roles", default=None, help="Optional Phase 1 track role overrides")
+    p_dir.add_argument("--force", action="store_true", help="Bypass Phase 6 cache and regenerate editorial plan")
+    p_dir.add_argument("--json", action="store_true", help="Print full EditorialPlanManifest as JSON")
+    p_dir.set_defaults(func=cmd_direct)
 
     return parser
 

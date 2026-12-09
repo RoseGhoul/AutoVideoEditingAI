@@ -50,12 +50,14 @@ Inspected directly on the target Windows machine prior to Phase 0:
 - **Commentary & Reaction Mode**: Opinions, dialogue continuity, topic transitions, humor, appropriate reaction effects.
 - **Shorts Mode**: Opening hooks, concise high-retention vertical storytelling, dynamic captions.
 
-Every profile exposes explicit **pacing & immersion guardrails** enforced across Phases 4–7 and learned from user feedback in Phase 12:
+Every profile exposes explicit **pacing, immersion & creative taste guardrails** enforced across Phases 4–10 and learned from user feedback or reference edits in Phase 12:
 - `pacing_style`: `immersive` | `balanced` | `fast` | `shorts`
 - `min_shot_duration_seconds`: minimum uncut shot duration to prevent jarring micro-cuts.
 - `max_cuts_per_minute`: hard ceiling on cut density per minute.
 - `bridge_gap_seconds`: automatically bridges short gaps between kept segments uncut instead of inserting a jump-cut.
 - `do_not_fragment` continuous-arc protection: visual/audio/transcript detectors tag in-game cutscenes, stealth/whisper tension, active boss/combat arcs, and tutorial command screens so the rough-cutter trims *around* them rather than chopping *inside* them.
+- **Creative Taste Rules (Phases 9–10)**: configurable meme/SFX frequency ceilings (`max_memes_per_minute`, `meme_cooldown_seconds`), allowed/disallowed contexts (e.g., never place memes during cutscenes or tutorial steps), and zoom/overlay intensity limits.
+- **Reference-Video Taste Profile Extraction (Phase 12)**: optional analyzer accepting 5+ user-supplied reference videos (past edits or favorite creators) to empirically measure cut cadence, shot-length distribution, silence tolerance, and effect burst density and auto-generate a reusable starter `profiles/<taste>.yaml`.
 
 ## 5. High-Level Pipeline
 
@@ -93,11 +95,11 @@ All 15 phases are preserved. Phases 5–7 are designed so optional modality sign
   - **Phase 7 (V0.3 MVP)**: Automatic Rough-Cut Editing, Manifest Validator (including deterministic technical QA), & Resolve Execution.
 - **Stage D — Creative Editing**
   - **Phase 8**: Intelligent Subtitle Engine (SRT + Fusion `Text+` dynamic templates).
-  - **Phase 9**: Meme & SFX Asset Library & Context-Aware Retrieval.
+  - **Phase 9**: Meme & SFX Asset Library, Taste-Profile Frequency/Cooldown Rules & Context-Aware Retrieval.
   - **Phase 10 (V0.5)**: Creative Effects (OTIO/FCPXML/Fusion) & Per-Track Audio Mixing/Ducking.
 - **Stage E — Autonomy & Personalization**
   - **Phase 11**: Editorial/Semantic Quality Assurance & Bounded Self-Correction.
-  - **Phase 12 (V0.8)**: Personalized Editing Intelligence via Timeline Diffing & Preference Learning.
+  - **Phase 12 (V0.8)**: Personalized Editing Intelligence via Timeline Diffing, Preference Learning & Reference-Video Taste Profile Extraction.
 - **Stage F — Product Development**
   - **Phase 13**: Application Interface & Orchestration.
   - **Phase 14 (V1.0)**: Optimization, Benchmarking, Packaging & Final Validation.
