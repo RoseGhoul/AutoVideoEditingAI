@@ -42,12 +42,20 @@ Inspected directly on the target Windows machine prior to Phase 0:
    - Model-agnostic LLM provider abstraction (deferred until Phase 4/6).
 7. **Honest Reporting & Independent Auditing**: Clearly distinguish implemented, tested, mocked, untested, and unsupported capabilities. Never present mocked tests as live Resolve integration evidence.
 
-## 4. Supported Content Profiles (Configurable YAML)
+## 4. Supported Content Profiles & Immersion Guardrails (Configurable YAML)
 
-- **Gameplay Mode**: Setup/action/payoff arcs, clutches, wins/losses, humor, reactions, contextual memes/SFX; trims loading screens and dead travel.
+- **Gameplay Highlights Mode**: Setup/action/payoff arcs, clutches, wins/losses, humor, reactions, contextual memes/SFX; trims loading screens and dead travel.
+- **Immersive Gameplay / Let's Play Mode**: Preserves tension, atmosphere, cutscenes, stealth, and continuous combat sequences without jarring jump-cuts; trims only dead travel, loading screens, or idle menus.
 - **Tutorial & Guide Mode**: Educational clarity, prerequisites, commands, demonstrations, on-screen info; avoids aggressive cuts or excessive memes.
 - **Commentary & Reaction Mode**: Opinions, dialogue continuity, topic transitions, humor, appropriate reaction effects.
 - **Shorts Mode**: Opening hooks, concise high-retention vertical storytelling, dynamic captions.
+
+Every profile exposes explicit **pacing & immersion guardrails** enforced across Phases 4–7 and learned from user feedback in Phase 12:
+- `pacing_style`: `immersive` | `balanced` | `fast` | `shorts`
+- `min_shot_duration_seconds`: minimum uncut shot duration to prevent jarring micro-cuts.
+- `max_cuts_per_minute`: hard ceiling on cut density per minute.
+- `bridge_gap_seconds`: automatically bridges short gaps between kept segments uncut instead of inserting a jump-cut.
+- `do_not_fragment` continuous-arc protection: visual/audio/transcript detectors tag in-game cutscenes, stealth/whisper tension, active boss/combat arcs, and tutorial command screens so the rough-cutter trims *around* them rather than chopping *inside* them.
 
 ## 5. High-Level Pipeline
 

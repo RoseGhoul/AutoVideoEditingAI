@@ -197,12 +197,37 @@ class AudioAnalysisConfig(BaseModel):
     merge_event_gap_seconds: float = Field(default=0.75, ge=0.0, le=5.0)
 
 
+class VisualAnalysisConfig(BaseModel):
+    sample_fps: float = Field(default=2.0, ge=0.25, le=10.0)
+    analysis_width: int = Field(default=640, ge=160, le=1920)
+    analysis_height: int = Field(default=360, ge=90, le=1080)
+    flow_width: int = Field(default=160, ge=64, le=640)
+    flow_height: int = Field(default=90, ge=36, le=360)
+    scene_cut_hist_threshold: float = Field(default=0.42, ge=0.05, le=1.0)
+    scene_cut_diff_threshold: float = Field(default=0.18, ge=0.02, le=1.0)
+    static_diff_threshold: float = Field(default=0.012, ge=0.001, le=0.2)
+    static_min_duration_seconds: float = Field(default=3.0, ge=0.5, le=60.0)
+    action_motion_threshold: float = Field(default=0.45, ge=0.1, le=1.0)
+    hud_change_threshold: float = Field(default=0.10, ge=0.01, le=1.0)
+    ocr_enabled: bool = True
+    ocr_min_confidence: float = Field(default=0.55, ge=0.1, le=1.0)
+    ocr_min_interval_seconds: float = Field(default=3.0, ge=0.5, le=60.0)
+    ocr_checkpoint_interval_seconds: float = Field(default=10.0, ge=1.0, le=120.0)
+    ocr_max_frames: int = Field(default=20, ge=1, le=500)
+    extract_keyframes: bool = False
+    max_keyframes: int = Field(default=12, ge=1, le=100)
+    enabled_plugins: list[str] = Field(
+        default_factory=lambda: ["generic_gameplay", "fps_hud"]
+    )
+
+
 class AppConfig(BaseModel):
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     ffmpeg: FfmpegConfig = Field(default_factory=FfmpegConfig)
     preprocessing: PreprocessingConfig = Field(default_factory=PreprocessingConfig)
     transcription: TranscriptionConfig = Field(default_factory=TranscriptionConfig)
     audio_analysis: AudioAnalysisConfig = Field(default_factory=AudioAnalysisConfig)
+    visual_analysis: VisualAnalysisConfig = Field(default_factory=VisualAnalysisConfig)
     resolve: ResolveConfig = Field(default_factory=ResolveConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     privacy: PrivacyConfig = Field(default_factory=PrivacyConfig)

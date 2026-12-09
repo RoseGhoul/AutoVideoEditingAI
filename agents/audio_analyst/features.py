@@ -76,29 +76,55 @@ def extract_windowed_features(
     step_samples = max(1, int(round(step * sample_rate)))
     n_windows = max(1, int(math.ceil(samples.size / step_samples)))
 
+    # 1. Chunked STFT (5-minute blocks) so multi-hour VODs stay under ~30 MB RAM
     nperseg = max(256, int(round(sample_rate * 0.04)))
     noverlap = nperseg // 2
-    freqs, stft_times, zxx = stft(
-        samples,
-        fs=sample_rate,
-        window="hann",
-        nperseg=nperseg,
-        noverlap=noverlap,
-        boundary=None,
-    )
-    mag = np.abs(zxx)
-    power = mag * mag
-    power_sum = np.sum(power, axis=0) + 1e-12
+    stft_block_sec = 300
+    block_samples = max(step_samples, int(stft_block_sec * sample_rate))
+    # Align block size to whole step windows
+    block_samples = max(step_samples, (block_samples // step_samples) * step_samples)
 
-    centroid_frames = np.sum(freqs[:, None] * power, axis=0) / power_sum
-    low_mask = freqs <= 250.0
-    low_ratio_frames = np.sum(power[low_mask, :], axis=0) / power_sum
+    stft_time_chunks: list[np.ndarray] = []
+    centroid_chunks: list[np.ndarray] = []
+    low_ratio_chunks: list[np.ndarray] = []
+    flux_chunks: list[np.ndarray] = []
 
-    if mag.shape[1] >= 2:
-        diff_mag = np.maximum(0.0, mag[:, 1:] - mag[:, :-1])
-        flux_frames = np.concatenate(([0.0], np.mean(diff_mag, axis=0)))
+    for b_start in range(0, samples.size, block_samples):
+        b_seg = samples[b_start : min(samples.size, b_start + block_samples)]
+        if b_seg.size < nperseg:
+            continue
+        freqs, b_times, zxx = stft(
+            b_seg,
+            fs=sample_rate,
+            window="hann",
+            nperseg=nperseg,
+            noverlap=noverlap,
+            boundary=None,
+        )
+        mag = np.abs(zxx)
+        power = mag * mag
+        power_sum = np.sum(power, axis=0) + 1e-12
+        low_mask = freqs <= 250.0
+
+        stft_time_chunks.append(b_times + (b_start / sample_rate))
+        centroid_chunks.append(np.sum(freqs[:, None] * power, axis=0) / power_sum)
+        low_ratio_chunks.append(np.sum(power[low_mask, :], axis=0) / power_sum)
+        if mag.shape[1] >= 2:
+            diff_mag = np.maximum(0.0, mag[:, 1:] - mag[:, :-1])
+            flux_chunks.append(np.concatenate(([0.0], np.mean(diff_mag, axis=0))))
+        else:
+            flux_chunks.append(np.zeros(mag.shape[1], dtype=np.float64))
+
+    if stft_time_chunks:
+        stft_times = np.concatenate(stft_time_chunks)
+        centroid_frames = np.concatenate(centroid_chunks)
+        low_ratio_frames = np.concatenate(low_ratio_chunks)
+        flux_frames = np.concatenate(flux_chunks)
     else:
-        flux_frames = np.zeros(mag.shape[1], dtype=np.float64)
+        stft_times = np.zeros(0, dtype=np.float64)
+        centroid_frames = np.zeros(0, dtype=np.float64)
+        low_ratio_frames = np.zeros(0, dtype=np.float64)
+        flux_frames = np.zeros(0, dtype=np.float64)
 
     env_rate = 50.0
     env_hop = max(1, int(round(sample_rate / env_rate)))

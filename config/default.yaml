@@ -67,6 +67,30 @@ audio_analysis:
   min_event_duration_seconds: 0.4
   merge_event_gap_seconds: 0.75
 
+visual_analysis:
+  sample_fps: 2.0
+  analysis_width: 640
+  analysis_height: 360
+  flow_width: 160
+  flow_height: 90
+  scene_cut_hist_threshold: 0.42
+  scene_cut_diff_threshold: 0.18
+  static_diff_threshold: 0.012
+  static_min_duration_seconds: 3.0
+  action_motion_threshold: 0.45
+  hud_change_threshold: 0.10
+  ocr_enabled: true
+  ocr_min_confidence: 0.55
+  # Run OCR selectively when HUD/scene changes, plus periodic checkpoints (seconds)
+  ocr_min_interval_seconds: 3.0
+  ocr_checkpoint_interval_seconds: 10.0
+  ocr_max_frames: 20
+  extract_keyframes: false
+  max_keyframes: 12
+  enabled_plugins:
+    - "generic_gameplay"
+    - "fps_hud"
+
 resolve:
   # Leave blank to auto-detect standard Windows paths, or specify custom drive/folder paths.
   install_dir: "C:\\Program Files\\Blackmagic Design\\DaVinci Resolve"

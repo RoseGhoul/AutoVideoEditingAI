@@ -11,6 +11,7 @@ from pathlib import Path
 from agents.audio_analyst.pipeline import analyze_audio_intelligence
 from agents.transcript_analyst.benchmark import benchmark_whisper_hardware
 from agents.transcript_analyst.pipeline import transcribe_media
+from agents.visual_analyst.pipeline import analyze_visual_intelligence
 from core.config import check_disk_space, get_project_root, load_config
 from core.logging_utils import setup_logging
 from core.resource_manager import ctranslate2_cuda_available, query_nvidia_gpu
@@ -544,10 +545,79 @@ def cmd_analyze_audio(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_analyze_visual(args: argparse.Namespace) -> int:
+    root = get_project_root()
+    config = load_config(project_root=root)
+    logger = setup_logging(config, root)
+
+    video_path = Path(args.video)
+    if not video_path.is_absolute():
+        video_path = (root / video_path).resolve()
+    if not video_path.is_file():
+        logger.error("Input video not found: %s", video_path)
+        return 2
+
+    plugins = (
+        [p.strip() for p in args.plugins.split(",") if p.strip()]
+        if args.plugins
+        else None
+    )
+
+    try:
+        manifest = analyze_visual_intelligence(
+            source_path=video_path,
+            config=config,
+            project_root=root,
+            sample_fps=args.sample_fps,
+            plugins=plugins,
+            ocr_enabled=False if args.no_ocr else None,
+            extract_keyframes=True if args.extract_keyframes else None,
+            force=args.force,
+        )
+    except Exception as exc:
+        logger.error("Phase 4 visual intelligence failed: %s", exc)
+        return 1
+
+    if args.json:
+        print(manifest.model_dump_json(indent=2))
+        return 0
+
+    print("=== Phase 4 Visual & Gameplay Intelligence Result ===")
+    print(f"Media ID        : {manifest.media_id} (cache_hit={manifest.cache_hit})")
+    print(
+        f"Sampling        : {manifest.sampled_frames} frames @ {manifest.sample_fps} FPS "
+        f"({manifest.analysis_resolution[0]}x{manifest.analysis_resolution[1]}) | "
+        f"scene_cuts={manifest.scene_cut_count} | elapsed={manifest.elapsed_seconds:.2f}s"
+    )
+    print(f"Plugins / OCR   : plugins={manifest.enabled_plugins} | ocr_enabled={manifest.ocr_enabled} ({len(manifest.ocr_detections)} hits)")
+    print(f"Total Events    : {manifest.total_events} | Keyframes Saved: {len(manifest.keyframes)}")
+    if manifest.events:
+        print("Detected Visual Events (first 15):")
+        for ev in manifest.events[:15]:
+            prot = " [DO_NOT_FRAGMENT]" if ev.do_not_fragment else ""
+            print(
+                f"  [{ev.event_id}] {ev.start_seconds:6.2f}s–{ev.end_seconds:6.2f}s "
+                f"{ev.event_type:20s} ({ev.plugin_name}, conf={ev.confidence:.2f}, int={ev.intensity:.2f}){prot}"
+            )
+            print(f"      {ev.reason}")
+    if manifest.ocr_detections:
+        print("Sample OCR Detections (first 8):")
+        for det in manifest.ocr_detections[:8]:
+            print(f"  - t={det.time_seconds:6.2f}s ({det.roi_name}, conf={det.confidence:.2f}): {det.text!r}")
+    if manifest.vlm_summary.skipped_reason:
+        print(f"VLM Status      : skipped — {manifest.vlm_summary.skipped_reason}")
+    print(f"Manifest Cached : {Path(manifest.cache_dir) / 'visual_intelligence_manifest.json'}")
+    if manifest.warnings:
+        print("Warnings:")
+        for w in manifest.warnings:
+            print(f"  - {w}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ave",
-        description="Auto Video Editing AI — CLI (Phases 0–3)",
+        description="Auto Video Editing AI — CLI (Phases 0–4)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -623,6 +693,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_audio.add_argument("--force", action="store_true", help="Bypass Phase 3 cache and re-run")
     p_audio.add_argument("--json", action="store_true", help="Print full AudioIntelligenceManifest as JSON")
     p_audio.set_defaults(func=cmd_analyze_audio)
+
+    p_vis = sub.add_parser(
+        "analyze-visual",
+        help="Phase 4: Coarse-to-fine scene cuts, motion, HUD ROI changes, selective OCR, and visual plugins",
+    )
+    p_vis.add_argument("--video", required=True, help="Path to raw video recording")
+    p_vis.add_argument("--sample-fps", type=float, default=None, help="Frame sampling rate in FPS (default: 2.0)")
+    p_vis.add_argument(
+        "--plugins",
+        default=None,
+        help="Comma-separated plugins (e.g., 'generic_gameplay,fps_hud' or 'generic_gameplay,tutorial_screen')",
+    )
+    p_vis.add_argument("--no-ocr", action="store_true", help="Disable selective RapidOCR pass")
+    p_vis.add_argument("--extract-keyframes", action="store_true", help="Save selective JPEG keyframes to cache")
+    p_vis.add_argument("--force", action="store_true", help="Bypass Phase 4 cache and re-run")
+    p_vis.add_argument("--json", action="store_true", help="Print full VisualIntelligenceManifest as JSON")
+    p_vis.set_defaults(func=cmd_analyze_visual)
 
     return parser
 
