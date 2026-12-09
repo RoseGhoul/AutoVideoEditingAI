@@ -15,6 +15,7 @@ dependencies = [
     "nvidia-cudnn-cu12>=9.0,<9.10; sys_platform == 'win32'",
     "pydantic>=2.7,<3.0",
     "pyyaml>=6.0,<7.0",
+    "scipy>=1.14,<2.0",
 ]
 
 [project.optional-dependencies]

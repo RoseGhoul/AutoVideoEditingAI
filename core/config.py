@@ -179,11 +179,30 @@ class TranscriptionConfig(BaseModel):
     condition_on_previous_text: bool = True
 
 
+class AudioAnalysisConfig(BaseModel):
+    timeline_step_seconds: float = Field(default=0.5, ge=0.1, le=5.0)
+    pitch_min_hz: float = Field(default=75.0, ge=40.0, le=300.0)
+    pitch_max_hz: float = Field(default=650.0, ge=250.0, le=1200.0)
+    pitch_frame_ms: int = Field(default=40, ge=20, le=100)
+    pitch_hop_ms: int = Field(default=20, ge=10, le=50)
+    yin_threshold: float = Field(default=0.15, ge=0.05, le=0.5)
+    energy_z_excitement: float = Field(default=1.5, ge=0.5, le=5.0)
+    energy_z_scream: float = Field(default=2.2, ge=1.0, le=6.0)
+    pitch_semitones_excitement: float = Field(default=2.5, ge=0.5, le=12.0)
+    pitch_semitones_scream: float = Field(default=5.0, ge=1.5, le=18.0)
+    laughter_mod_threshold: float = Field(default=0.35, ge=0.1, le=1.0)
+    game_impact_flux_z: float = Field(default=2.5, ge=1.0, le=8.0)
+    game_action_intensity_threshold: float = Field(default=0.62, ge=0.2, le=0.95)
+    min_event_duration_seconds: float = Field(default=0.4, ge=0.1, le=5.0)
+    merge_event_gap_seconds: float = Field(default=0.75, ge=0.0, le=5.0)
+
+
 class AppConfig(BaseModel):
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     ffmpeg: FfmpegConfig = Field(default_factory=FfmpegConfig)
     preprocessing: PreprocessingConfig = Field(default_factory=PreprocessingConfig)
     transcription: TranscriptionConfig = Field(default_factory=TranscriptionConfig)
+    audio_analysis: AudioAnalysisConfig = Field(default_factory=AudioAnalysisConfig)
     resolve: ResolveConfig = Field(default_factory=ResolveConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     privacy: PrivacyConfig = Field(default_factory=PrivacyConfig)

@@ -50,6 +50,23 @@ transcription:
   # Keep false for mixed-language commentary where topic/language switches frequently
   condition_on_previous_text: true
 
+audio_analysis:
+  timeline_step_seconds: 0.5
+  pitch_min_hz: 75.0
+  pitch_max_hz: 650.0
+  pitch_frame_ms: 40
+  pitch_hop_ms: 20
+  yin_threshold: 0.15
+  energy_z_excitement: 1.5
+  energy_z_scream: 2.2
+  pitch_semitones_excitement: 2.5
+  pitch_semitones_scream: 5.0
+  laughter_mod_threshold: 0.35
+  game_impact_flux_z: 2.5
+  game_action_intensity_threshold: 0.62
+  min_event_duration_seconds: 0.4
+  merge_event_gap_seconds: 0.75
+
 resolve:
   # Leave blank to auto-detect standard Windows paths, or specify custom drive/folder paths.
   install_dir: "C:\\Program Files\\Blackmagic Design\\DaVinci Resolve"

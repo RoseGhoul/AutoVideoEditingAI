@@ -8,6 +8,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from agents.audio_analyst.pipeline import analyze_audio_intelligence
 from agents.transcript_analyst.benchmark import benchmark_whisper_hardware
 from agents.transcript_analyst.pipeline import transcribe_media
 from core.config import check_disk_space, get_project_root, load_config
@@ -474,10 +475,79 @@ def cmd_benchmark_whisper(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_analyze_audio(args: argparse.Namespace) -> int:
+    root = get_project_root()
+    config = load_config(project_root=root)
+    logger = setup_logging(config, root)
+
+    video_path = Path(args.video)
+    if not video_path.is_absolute():
+        video_path = (root / video_path).resolve()
+    if not video_path.is_file():
+        logger.error("Input video not found: %s", video_path)
+        return 2
+
+    try:
+        overrides = parse_track_roles_arg(args.track_roles)
+        track_indices = parse_track_indices_arg(args.tracks)
+    except ValueError as exc:
+        logger.error("Invalid argument: %s", exc)
+        return 2
+
+    try:
+        manifest = analyze_audio_intelligence(
+            source_path=video_path,
+            config=config,
+            project_root=root,
+            track_indices=track_indices,
+            track_role_overrides=overrides or None,
+            step_seconds=args.step_seconds,
+            force=args.force,
+        )
+    except Exception as exc:
+        logger.error("Phase 3 audio intelligence failed: %s", exc)
+        return 1
+
+    if args.json:
+        print(manifest.model_dump_json(indent=2))
+        return 0
+
+    print("=== Phase 3 Audio Intelligence Result ===")
+    print(f"Media ID        : {manifest.media_id} (cache_hit={manifest.cache_hit})")
+    print(f"Tracks Analyzed : {manifest.analyzed_track_indices} (step={manifest.timeline_step_seconds}s)")
+    print(f"Total Events    : {manifest.total_events} | Elapsed: {manifest.elapsed_seconds:.2f}s")
+    for tr in manifest.tracks:
+        vb = tr.vocal_baseline
+        vb_str = (
+            f"baseline_pitch={vb.median_pitch_hz}Hz, baseline_rms={vb.median_rms_dbfs}dBFS"
+            if vb and vb.valid
+            else "no vocal baseline"
+        )
+        print(
+            f"  - A{tr.audio_track_index} [{tr.speaker_label}/{tr.track_role}, mode={tr.analysis_mode}]: "
+            f"mean_int={tr.mean_intensity:.2f}, peak_int={tr.peak_intensity:.2f}, "
+            f"events={len(tr.events)} ({vb_str})"
+        )
+    if manifest.merged_events:
+        print("Detected Acoustic Events (top 15 by chronology):")
+        for ev in manifest.merged_events[:15]:
+            print(
+                f"  [{ev.event_id}] {ev.start_seconds:6.2f}s–{ev.end_seconds:6.2f}s "
+                f"[{ev.speaker_label}] {ev.event_type:22s} "
+                f"(conf={ev.confidence:.2f}, int={ev.intensity:.2f}) — {ev.reason}"
+            )
+    print(f"Manifest Cached : {Path(manifest.cache_dir) / 'audio_intelligence_manifest.json'}")
+    if manifest.warnings:
+        print("Warnings:")
+        for w in manifest.warnings:
+            print(f"  - {w}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ave",
-        description="Auto Video Editing AI — CLI (Phases 0–2)",
+        description="Auto Video Editing AI — CLI (Phases 0–3)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -541,6 +611,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--devices", default="cuda,cpu", help="Comma-separated devices (default: 'cuda,cpu')")
     p_bench.add_argument("--save-report", default=None, help="Optional output JSON report path")
     p_bench.set_defaults(func=cmd_benchmark_whisper)
+
+    p_audio = sub.add_parser(
+        "analyze-audio",
+        help="Phase 3: Extract vocal pitch/baseline, emotional intensity, and acoustic events",
+    )
+    p_audio.add_argument("--video", required=True, help="Path to raw video recording")
+    p_audio.add_argument("--tracks", default=None, help="Optional comma-separated 1-based audio tracks to analyze")
+    p_audio.add_argument("--track-roles", default=None, help="Optional Phase 1 track role overrides")
+    p_audio.add_argument("--step-seconds", type=float, default=None, help="Timeline sampling step in seconds (default: 0.5)")
+    p_audio.add_argument("--force", action="store_true", help="Bypass Phase 3 cache and re-run")
+    p_audio.add_argument("--json", action="store_true", help="Print full AudioIntelligenceManifest as JSON")
+    p_audio.set_defaults(func=cmd_analyze_audio)
 
     return parser
 
