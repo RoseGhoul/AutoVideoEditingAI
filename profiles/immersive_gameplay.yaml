@@ -1,0 +1,25 @@
+name: "immersive_gameplay"
+display_name: "Immersive Gameplay / Let's Play"
+description: "Preserves narrative atmosphere, cutscenes, stealth tension, and uninterrupted boss/combat arcs with minimal cuts; trims only loading screens and long idle downtime."
+
+pacing_style: "immersive"
+min_shot_duration_seconds: 12.0
+max_cuts_per_minute: 3.5
+bridge_gap_seconds: 10.0
+setup_pad_seconds: 6.0
+payoff_pad_seconds: 4.0
+candidate_score_threshold: 0.28
+redundancy_penalty_weight: 0.08
+preserve_do_not_fragment: true
+
+weights:
+  vocal_excitement: 0.22
+  game_audio_intensity: 0.22
+  transcript_importance: 0.22
+  visual_activity: 0.24
+  hud_ocr_significance: 0.10
+  cross_modal_synergy: 0.20
+
+visual_plugins:
+  - "generic_gameplay"
+  - "fps_hud"

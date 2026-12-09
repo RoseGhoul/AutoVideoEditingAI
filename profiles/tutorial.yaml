@@ -1,0 +1,25 @@
+name: "tutorial"
+display_name: "Tutorial & Guide"
+description: "Prioritizes spoken explanations, step-by-step instructions, commands, and stable on-screen code/UI demonstrations with gentle pacing."
+
+pacing_style: "balanced"
+min_shot_duration_seconds: 6.0
+max_cuts_per_minute: 6.0
+bridge_gap_seconds: 5.0
+setup_pad_seconds: 2.0
+payoff_pad_seconds: 2.0
+candidate_score_threshold: 0.30
+redundancy_penalty_weight: 0.10
+preserve_do_not_fragment: true
+
+weights:
+  vocal_excitement: 0.10
+  game_audio_intensity: 0.05
+  transcript_importance: 0.45
+  visual_activity: 0.15
+  hud_ocr_significance: 0.25
+  cross_modal_synergy: 0.15
+
+visual_plugins:
+  - "generic_gameplay"
+  - "tutorial_screen"

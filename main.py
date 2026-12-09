@@ -13,7 +13,9 @@ from agents.transcript_analyst.benchmark import benchmark_whisper_hardware
 from agents.transcript_analyst.pipeline import transcribe_media
 from agents.visual_analyst.pipeline import analyze_visual_intelligence
 from core.config import check_disk_space, get_project_root, load_config
+from core.highlight_scorer import run_multimodal_fusion
 from core.logging_utils import setup_logging
+from core.profile_loader import list_available_profiles
 from core.resource_manager import ctranslate2_cuda_available, query_nvidia_gpu
 from integrations.davinci.bridge import ResolveBridgeClient, ResolveBridgeError
 from integrations.ffmpeg.probe import FfmpegError, get_binary_version
@@ -614,10 +616,85 @@ def cmd_analyze_visual(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fuse(args: argparse.Namespace) -> int:
+    root = get_project_root()
+    config = load_config(project_root=root)
+    logger = setup_logging(config, root)
+
+    video_path = Path(args.video)
+    if not video_path.is_absolute():
+        video_path = (root / video_path).resolve()
+    if not video_path.is_file():
+        logger.error("Input video not found: %s", video_path)
+        return 2
+
+    try:
+        overrides = parse_track_roles_arg(args.track_roles)
+    except ValueError as exc:
+        logger.error("Invalid --track-roles argument: %s", exc)
+        return 2
+
+    try:
+        manifest = run_multimodal_fusion(
+            source_path=video_path,
+            config=config,
+            project_root=root,
+            profile_name=args.profile,
+            include_transcript=not args.no_transcript,
+            include_audio=not args.no_audio,
+            include_visual=not args.no_visual,
+            ocr_enabled=False if args.no_ocr else None,
+            track_role_overrides=overrides or None,
+            force=args.force,
+        )
+    except Exception as exc:
+        logger.error("Phase 5 multimodal fusion failed: %s", exc)
+        return 1
+
+    if args.json:
+        print(manifest.model_dump_json(indent=2))
+        return 0
+
+    print("=== Phase 5 Multimodal Feature Fusion Result ===")
+    print(f"Media ID        : {manifest.media_id} (cache_hit={manifest.cache_hit})")
+    print(
+        f"Profile         : {manifest.profile_name} (pacing={manifest.pacing_style}) | "
+        f"modalities={manifest.modalities_available}"
+    )
+    print(
+        f"Overview        : {len(manifest.unified_events)} unified events -> "
+        f"{len(manifest.candidates)} ranked candidates ({manifest.protected_arc_count} protected), "
+        f"{len(manifest.trim_candidates)} trim zones | "
+        f"est_keep={manifest.estimated_keep_seconds:.1f}s / {manifest.duration_seconds:.1f}s "
+        f"({manifest.estimated_keep_ratio * 100:.1f}%) | elapsed={manifest.elapsed_seconds:.2f}s"
+    )
+    if manifest.candidates:
+        print("Top Candidate Highlights (by rank):")
+        for c in manifest.candidates[:10]:
+            prot = " [DO_NOT_FRAGMENT]" if c.do_not_fragment else ""
+            print(
+                f"  #{c.rank:02d} [{c.candidate_id}] {c.start_seconds:6.2f}s–{c.end_seconds:6.2f}s "
+                f"({c.duration_seconds:5.1f}s) | score={c.score:.2f} | conf={c.confidence:.2f} | "
+                f"action={c.action:9s} | mods={c.modalities_present}{prot}"
+            )
+            print(f"      why: {c.explanation}")
+            if c.transcript_excerpt:
+                print(f"      txt: {c.transcript_excerpt[:140]}")
+    if manifest.trim_candidates:
+        print("Trim Candidates (first 5):")
+        for t in manifest.trim_candidates[:5]:
+            print(
+                f"  [{t.trim_id}] {t.start_seconds:6.2f}s–{t.end_seconds:6.2f}s "
+                f"({t.duration_seconds:5.1f}s, conf={t.confidence:.2f}) — {t.reason}"
+            )
+    print(f"Manifest Cached : {Path(manifest.cache_dir) / f'fusion_{manifest.profile_name}_manifest.json'}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ave",
-        description="Auto Video Editing AI — CLI (Phases 0–4)",
+        description="Auto Video Editing AI — CLI (Phases 0–5)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -710,6 +787,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_vis.add_argument("--force", action="store_true", help="Bypass Phase 4 cache and re-run")
     p_vis.add_argument("--json", action="store_true", help="Print full VisualIntelligenceManifest as JSON")
     p_vis.set_defaults(func=cmd_analyze_visual)
+
+    p_fuse = sub.add_parser(
+        "fuse",
+        help="Phase 5: Fuse transcript, audio, and visual intelligence into ranked candidate highlights",
+    )
+    p_fuse.add_argument("--video", required=True, help="Path to raw video recording")
+    p_fuse.add_argument(
+        "--profile",
+        default="gameplay",
+        help=f"Editing profile name or YAML path (available: {', '.join(list_available_profiles(get_project_root()))})",
+    )
+    p_fuse.add_argument("--no-transcript", action="store_true", help="Skip Phase 2 transcript modality")
+    p_fuse.add_argument("--no-audio", action="store_true", help="Skip Phase 3 audio modality")
+    p_fuse.add_argument("--no-visual", action="store_true", help="Skip Phase 4 visual modality")
+    p_fuse.add_argument("--no-ocr", action="store_true", help="Disable RapidOCR during Phase 4 visual pass")
+    p_fuse.add_argument("--track-roles", default=None, help="Optional Phase 1 track role overrides")
+    p_fuse.add_argument("--force", action="store_true", help="Bypass Phase 5 cache and re-run fusion")
+    p_fuse.add_argument("--json", action="store_true", help="Print full MultimodalFusionManifest as JSON")
+    p_fuse.set_defaults(func=cmd_fuse)
 
     return parser
 

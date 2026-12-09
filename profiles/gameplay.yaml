@@ -1,0 +1,25 @@
+name: "gameplay"
+display_name: "Gameplay Highlights"
+description: "Balances exciting gameplay action, clutches, emotional reactions, humor, and setups/payoffs while trimming loading screens and idle travel."
+
+pacing_style: "balanced"
+min_shot_duration_seconds: 4.0
+max_cuts_per_minute: 10.0
+bridge_gap_seconds: 3.5
+setup_pad_seconds: 3.0
+payoff_pad_seconds: 2.5
+candidate_score_threshold: 0.38
+redundancy_penalty_weight: 0.15
+preserve_do_not_fragment: true
+
+weights:
+  vocal_excitement: 0.28
+  game_audio_intensity: 0.20
+  transcript_importance: 0.20
+  visual_activity: 0.22
+  hud_ocr_significance: 0.10
+  cross_modal_synergy: 0.22
+
+visual_plugins:
+  - "generic_gameplay"
+  - "fps_hud"

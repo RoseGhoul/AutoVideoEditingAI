@@ -1,0 +1,25 @@
+name: "shorts"
+display_name: "Shorts / High-Impact Vertical"
+description: "High-energy, tight pacing focused on strong opening hooks, peak reactions, clutches, and punchlines."
+
+pacing_style: "shorts"
+min_shot_duration_seconds: 2.0
+max_cuts_per_minute: 18.0
+bridge_gap_seconds: 1.5
+setup_pad_seconds: 1.5
+payoff_pad_seconds: 1.5
+candidate_score_threshold: 0.50
+redundancy_penalty_weight: 0.22
+preserve_do_not_fragment: true
+
+weights:
+  vocal_excitement: 0.34
+  game_audio_intensity: 0.20
+  transcript_importance: 0.18
+  visual_activity: 0.18
+  hud_ocr_significance: 0.10
+  cross_modal_synergy: 0.25
+
+visual_plugins:
+  - "generic_gameplay"
+  - "fps_hud"

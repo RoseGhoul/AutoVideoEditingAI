@@ -1,0 +1,24 @@
+name: "commentary"
+display_name: "Commentary & Reaction"
+description: "Prioritizes expressive commentary, humor, emotional reactions, and complete dialogue thoughts while removing dead air."
+
+pacing_style: "balanced"
+min_shot_duration_seconds: 4.5
+max_cuts_per_minute: 9.0
+bridge_gap_seconds: 3.0
+setup_pad_seconds: 2.5
+payoff_pad_seconds: 2.5
+candidate_score_threshold: 0.35
+redundancy_penalty_weight: 0.15
+preserve_do_not_fragment: true
+
+weights:
+  vocal_excitement: 0.35
+  game_audio_intensity: 0.05
+  transcript_importance: 0.35
+  visual_activity: 0.15
+  hud_ocr_significance: 0.10
+  cross_modal_synergy: 0.18
+
+visual_plugins:
+  - "generic_gameplay"
