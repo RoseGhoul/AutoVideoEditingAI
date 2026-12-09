@@ -1,0 +1,28 @@
+# Default configuration for Auto Video Editing AI (Phase 0)
+# Override locally via `config/local.yaml` or `AVE_*` environment variables.
+
+workspace:
+  root_dir: "workspace"
+  samples_subdir: "samples"
+  logs_subdir: "logs"
+  exports_subdir: "exports"
+  min_free_gb_warning: 25.0
+
+resolve:
+  # Leave blank to auto-detect standard Windows paths, or specify custom drive/folder paths.
+  install_dir: "C:\\Program Files\\Blackmagic Design\\DaVinci Resolve"
+  script_api_dir: "C:\\ProgramData\\Blackmagic Design\\DaVinci Resolve\\Support\\Developer\\Scripting"
+  script_lib_path: "C:\\Program Files\\Blackmagic Design\\DaVinci Resolve\\fusionscript.dll"
+  # Isolated official Python.org interpreter for fusionscript.dll compatibility (ADR-001 Option B)
+  python_executable: "C:\\Python314\\python.exe"
+  bridge_timeout_seconds: 90
+  isolated_project_prefix: "AVE_Phase0_Test_"
+
+logging:
+  level: "INFO"
+  log_to_file: true
+  log_filename: "ave.log"
+
+privacy:
+  # Allowed values: local_only | transcript_only | transcript_and_keyframes
+  data_egress_mode: "local_only"
