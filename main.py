@@ -1,4 +1,4 @@
-"""CLI entry point for Auto Video Editing AI (Phases 0–6)."""
+"""CLI entry point for Auto Video Editing AI (Phases 0–7)."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from agents.transcript_analyst.benchmark import benchmark_whisper_hardware
 from agents.transcript_analyst.pipeline import transcribe_media
 from agents.visual_analyst.pipeline import analyze_visual_intelligence
 from core.config import check_disk_space, get_project_root, load_config
+from core.edit_planner import run_rough_cut_pipeline
 from core.highlight_scorer import run_multimodal_fusion
 from core.logging_utils import setup_logging
 from core.profile_loader import list_available_profiles
@@ -798,10 +799,114 @@ def cmd_direct(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_rough_cut(args: argparse.Namespace) -> int:
+    root = get_project_root()
+    config = load_config(project_root=root)
+    logger = setup_logging(config, root)
+
+    video_path = Path(args.video)
+    if not video_path.is_absolute():
+        video_path = (root / video_path).resolve()
+    if not video_path.is_file():
+        logger.error("Input video not found: %s", video_path)
+        return 2
+
+    try:
+        overrides = parse_track_roles_arg(args.track_roles)
+    except ValueError as exc:
+        logger.error("Invalid --track-roles argument: %s", exc)
+        return 2
+
+    if args.target_duration is not None and args.target_duration <= 0:
+        logger.error("--target-duration must be positive, got %s", args.target_duration)
+        return 2
+
+    try:
+        edm, report = run_rough_cut_pipeline(
+            source_path=video_path,
+            config=config,
+            project_root=root,
+            profile_name=args.profile,
+            target_duration_seconds=args.target_duration,
+            user_instruction=args.instruction or "",
+            provider_override=args.provider,
+            model_override=args.model,
+            include_review=args.include_review,
+            add_markers=not args.no_markers,
+            export_fcpxml=args.export_fcpxml,
+            dry_run=args.dry_run,
+            project_name=args.project_name,
+            timeline_name=args.timeline_name,
+            ocr_enabled=False if args.no_ocr else None,
+            track_role_overrides=overrides or None,
+            force_direct=args.force_direct,
+        )
+    except Exception as exc:
+        logger.error("Phase 7 automatic rough-cut failed: %s", exc)
+        return 1
+
+    if args.json:
+        print(report.model_dump_json(indent=2))
+        return 0 if report.success else 1
+
+    print("=== Phase 7 Automatic Rough-Cut Result (V0.3 Core MVP) ===")
+    print(f"Success         : {report.success} (dry_run={report.dry_run})")
+    print(f"Media ID        : {report.media_id} | Profile: {edm.profile_name} ({edm.pacing_style})")
+    print(
+        f"Duration        : {edm.source_duration_seconds:.2f}s -> {edm.total_output_seconds:.2f}s "
+        f"({edm.compression_ratio * 100:.1f}% kept | {len(edm.clips)} clips | "
+        f"{edm.total_output_frames} frames @ {edm.nominal_fps} FPS)"
+    )
+    print(
+        f"Pre-Validation  : valid={report.validation.is_valid} "
+        f"(errors={report.validation.error_count}, warnings={report.validation.warning_count}, "
+        f"cuts/min={report.validation.estimated_cuts_per_minute:.1f})"
+    )
+    if not report.dry_run:
+        if report.resolve_info and report.resolve_info.connected:
+            print(
+                f"DaVinci Resolve : {report.resolve_info.product_name} {report.resolve_info.version_string} "
+                f"| Project: {report.project_name} | Timeline: {report.timeline_name}"
+            )
+        if report.sync_validation:
+            sv = report.sync_validation
+            print(
+                f"Resolve Audit   : clips={sv.observed_video_clips}/{sv.expected_video_clips} | "
+                f"frames={sv.observed_timeline_duration_frames}/{sv.expected_total_frames} "
+                f"(match={sv.duration_matches_expected}) | av_sync={sv.av_aligned_all_clips} "
+                f"(audio_tracks={sv.audio_track_count}, items/track={sv.audio_items_per_track})"
+            )
+            print(
+                f"Markers / Audio : markers={report.markers_applied}/{report.markers_requested} | "
+                f"muted_tracks={report.muted_audio_tracks} | source_untouched={report.source_media_untouched}"
+            )
+    if edm.clips:
+        print("Placed Clips (first 12):")
+        for c in edm.clips[:12]:
+            prot = " [PROTECTED]" if c.do_not_fragment else ""
+            print(
+                f"  [{c.clip_id}<-{c.source_ref_id}] {c.beat_role:11s} "
+                f"src={c.source_start_seconds:6.2f}s–{c.source_end_seconds:6.2f}s "
+                f"[{c.source_start_frame:5d},{c.source_end_frame:5d}) -> "
+                f"out={c.output_start_seconds:6.2f}s–{c.output_end_seconds:6.2f}s ({c.duration_seconds:5.1f}s){prot}"
+            )
+    print(f"EDM Export      : {report.edm_path}")
+    print(f"Cut Report (MD) : {report.cut_report_md_path}")
+    if report.fcpxml_path:
+        print(f"FCPXML Export   : {report.fcpxml_path}")
+    if report.error:
+        print(f"Error           : {report.error}")
+    if report.warnings:
+        print("Warnings:")
+        for w in report.warnings[:8]:
+            print(f"  - {w}")
+    return 0 if report.success else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ave",
-        description="Auto Video Editing AI — CLI (Phases 0–6)",
+        description="Auto Video Editing AI — CLI (Phases 0–7)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -951,6 +1056,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_dir.add_argument("--force", action="store_true", help="Bypass Phase 6 cache and regenerate editorial plan")
     p_dir.add_argument("--json", action="store_true", help="Print full EditorialPlanManifest as JSON")
     p_dir.set_defaults(func=cmd_direct)
+
+    p_cut = sub.add_parser(
+        "rough-cut",
+        help="Phase 7 (V0.3 MVP): Build validated EDM, cut report, and editable DaVinci Resolve rough-cut timeline",
+    )
+    p_cut.add_argument("--video", required=True, help="Path to raw video recording")
+    p_cut.add_argument(
+        "--profile",
+        default="gameplay",
+        help=f"Editing profile name or YAML path (available: {', '.join(list_available_profiles(get_project_root()))})",
+    )
+    p_cut.add_argument("--target-duration", type=float, default=None, help="Optional target output duration in seconds")
+    p_cut.add_argument(
+        "--provider",
+        choices=["offline", "ollama", "gemini", "openai", "anthropic"],
+        default=None,
+        help="Override Story Director provider (default from config: offline)",
+    )
+    p_cut.add_argument("--model", default=None, help="Optional LLM model override")
+    p_cut.add_argument("--instruction", default="", help="Optional natural-language editing note")
+    p_cut.add_argument("--include-review", action="store_true", help="Include 'review'-flagged clips in rough cut")
+    p_cut.add_argument("--no-markers", action="store_true", help="Do not add editorial beat markers on timeline")
+    p_cut.add_argument("--export-fcpxml", action="store_true", help="Also export an FCPXML 1.10 interchange file")
+    p_cut.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Generate and validate EDM + Cut Report without executing in DaVinci Resolve",
+    )
+    p_cut.add_argument("--project-name", default=None, help="Optional isolated DaVinci Resolve project name")
+    p_cut.add_argument("--timeline-name", default=None, help="Optional DaVinci Resolve timeline name")
+    p_cut.add_argument("--no-ocr", action="store_true", help="Disable RapidOCR if Phase 4 has not run yet")
+    p_cut.add_argument("--track-roles", default=None, help="Optional Phase 1 track role overrides")
+    p_cut.add_argument("--force-direct", action="store_true", help="Bypass Phase 6 cache before building EDM")
+    p_cut.add_argument("--json", action="store_true", help="Print full RoughCutExecutionReport as JSON")
+    p_cut.set_defaults(func=cmd_rough_cut)
 
     return parser
 

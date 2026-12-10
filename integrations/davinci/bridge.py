@@ -26,6 +26,7 @@ from schemas.phase0 import (
     TimelineItemSummary,
     TrackSummary,
 )
+from schemas.phase7 import EditDecisionManifest, RoughCutExecutionReport
 
 logger = logging.getLogger("ave.resolve.bridge")
 
@@ -434,6 +435,134 @@ class ResolveBridgeClient:
             timeline_items=items,
             sync_validation=sync_validation,
             interchange_validation=interchange_validation,
+            integrity_before=integrity_before,
+            integrity_after=integrity_after,
+            source_media_untouched=untouched,
+            warnings=warnings,
+            error=None if overall_success else "; ".join(sync_validation.discrepancies) or None,
+        )
+
+    def execute_rough_cut(
+        self,
+        edm: EditDecisionManifest,
+        project_name: str | None = None,
+        timeline_name: str | None = None,
+    ) -> RoughCutExecutionReport:
+        """Execute a validated Phase 7 EDM inside an isolated DaVinci Resolve Studio project."""
+        if edm.validation is None or not edm.validation.is_valid:
+            raise ResolveBridgeError(
+                "Refusing to execute unvalidated or invalid EditDecisionManifest in DaVinci Resolve."
+            )
+
+        source_path = Path(edm.source_path).resolve()
+        working_path = Path(edm.working_video_path).resolve()
+        integrity_before = compute_media_integrity(source_path)
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_profile = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in edm.profile_name)
+        proj = project_name or f"AVE_RoughCut_{safe_profile}_{timestamp}"
+        tl = timeline_name or f"AVE_{safe_profile}_RoughCut_{timestamp}"
+
+        clip_ranges_payload = [
+            {
+                "start_frame": c.source_start_frame,
+                "end_frame": c.source_end_frame,
+                "label": c.clip_id,
+            }
+            for c in edm.clips
+        ]
+        request_payload: dict[str, Any] = {
+            "action": "execute_rough_cut",
+            "project_name": proj,
+            "timeline_name": tl,
+            "working_video_path": str(working_path),
+            "clip_ranges": clip_ranges_payload,
+            "audio_tracks": [t.model_dump() for t in edm.audio_tracks],
+            "markers": [m.model_dump() for m in edm.markers],
+        }
+
+        raw = self._invoke(request_payload)
+        resolve_info = ResolvePingResult.model_validate(
+            raw.get("resolve_info") or {"connected": False}
+        )
+        warnings = [*edm.warnings, *(raw.get("warnings") or [])]
+
+        integrity_after = compute_media_integrity(source_path)
+        untouched = (
+            integrity_before.sha256 == integrity_after.sha256
+            and integrity_before.size_bytes == integrity_after.size_bytes
+        )
+
+        if not raw.get("success"):
+            return RoughCutExecutionReport(
+                created_at=datetime.now().isoformat(),
+                dry_run=False,
+                success=False,
+                media_id=edm.media_id,
+                profile_name=edm.profile_name,
+                source_media_path=str(source_path),
+                working_video_path=str(working_path),
+                validation=edm.validation,
+                project_name=raw.get("project_name", proj),
+                timeline_name=raw.get("timeline_name", tl),
+                resolve_info=resolve_info,
+                audio_inspection=parse_audio_mapping(raw.get("raw_audio_mapping")),
+                integrity_before=integrity_before,
+                integrity_after=integrity_after,
+                source_media_untouched=untouched,
+                warnings=warnings,
+                error=raw.get("error") or "Unknown Resolve rough-cut execution error.",
+            )
+
+        effective_ranges = [
+            ClipRange.model_validate(r) for r in (raw.get("effective_ranges") or clip_ranges_payload)
+        ]
+        audio_inspection = parse_audio_mapping(raw.get("raw_audio_mapping"))
+        tracks = [TrackSummary.model_validate(t) for t in (raw.get("tracks") or [])]
+        items = [TimelineItemSummary.model_validate(i) for i in (raw.get("timeline_items") or [])]
+
+        tl_start = raw.get("timeline_start_frame")
+        tl_end = raw.get("timeline_end_frame")
+        tl_duration = (
+            int(tl_end) - int(tl_start)
+            if tl_start is not None and tl_end is not None and int(tl_end) >= int(tl_start)
+            else None
+        )
+
+        sync_validation = validate_timeline_sync(
+            requested_ranges=effective_ranges,
+            timeline_items=items,
+            expected_audio_tracks=audio_inspection.track_count,
+            timeline_duration_frames=tl_duration,
+        )
+
+        overall_success = (
+            bool(raw.get("success"))
+            and untouched
+            and sync_validation.observed_video_clips == len(effective_ranges)
+            and sync_validation.duration_matches_expected
+            and sync_validation.av_aligned_all_clips
+        )
+
+        return RoughCutExecutionReport(
+            created_at=datetime.now().isoformat(),
+            dry_run=False,
+            success=overall_success,
+            media_id=edm.media_id,
+            profile_name=edm.profile_name,
+            source_media_path=str(source_path),
+            working_video_path=str(working_path),
+            validation=edm.validation,
+            project_name=raw.get("project_name", proj),
+            timeline_name=raw.get("timeline_name", tl),
+            resolve_info=resolve_info,
+            audio_inspection=audio_inspection,
+            tracks=tracks,
+            timeline_items=items,
+            sync_validation=sync_validation,
+            markers_requested=int(raw.get("markers_requested") or len(edm.markers)),
+            markers_applied=int(raw.get("markers_applied") or 0),
+            muted_audio_tracks=[int(x) for x in (raw.get("muted_audio_tracks") or [])],
             integrity_before=integrity_before,
             integrity_after=integrity_after,
             source_media_untouched=untouched,

@@ -471,6 +471,244 @@ def _handle_import_fcpxml(req: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _handle_rough_cut(req: dict[str, Any]) -> dict[str, Any]:
+    """Execute a validated Phase 7 Edit Decision Manifest inside an isolated DaVinci Resolve project."""
+    resolve, err = _connect_resolve()
+    if err or resolve is None:
+        return {
+            "success": False,
+            "resolve_info": {
+                "connected": False,
+                "bridge_python_version": sys.version.split()[0],
+                "bridge_python_executable": sys.executable,
+                "error": err,
+            },
+            "error": err,
+        }
+
+    resolve_info = _get_resolve_info(resolve)
+    warnings: list[str] = []
+
+    project_manager = resolve.GetProjectManager()
+    if project_manager is None:
+        return {
+            "success": False,
+            "resolve_info": resolve_info,
+            "error": "resolve.GetProjectManager() returned None.",
+        }
+
+    project_name = str(req["project_name"])
+    timeline_name = str(req["timeline_name"])
+    working_video_path = str(req["working_video_path"])
+    requested_ranges = list(req.get("clip_ranges") or [])
+    audio_track_plans = list(req.get("audio_tracks") or [])
+    marker_specs = list(req.get("markers") or [])
+
+    if not requested_ranges:
+        return {
+            "success": False,
+            "resolve_info": resolve_info,
+            "project_name": project_name,
+            "error": "No clip ranges provided to execute_rough_cut.",
+        }
+
+    # Always create a brand-new isolated project unless explicitly authorized later
+    project = project_manager.CreateProject(project_name)
+    if project is None:
+        return {
+            "success": False,
+            "resolve_info": resolve_info,
+            "project_name": project_name,
+            "error": f"Failed to create isolated Resolve project '{project_name}'.",
+        }
+
+    media_pool = project.GetMediaPool()
+    if media_pool is None:
+        return {
+            "success": False,
+            "resolve_info": resolve_info,
+            "project_name": project_name,
+            "error": "project.GetMediaPool() returned None.",
+        }
+
+    imported = media_pool.ImportMedia([working_video_path]) or []
+    if not imported:
+        return {
+            "success": False,
+            "resolve_info": resolve_info,
+            "project_name": project_name,
+            "error": f"MediaPool.ImportMedia failed for '{working_video_path}'.",
+        }
+
+    clip = imported[0]
+    clip_props = clip.GetClipProperty() or {}
+    total_frames = _parse_total_frames(clip_props)
+    width, height = _parse_resolution(clip_props)
+
+    raw_audio_mapping = None
+    try:
+        raw_audio_mapping = clip.GetAudioMapping()
+    except Exception as exc:
+        warnings.append(f"GetAudioMapping() failed: {exc}")
+
+    audio_mapping_dict: dict[str, Any] = {}
+    if isinstance(raw_audio_mapping, str) and raw_audio_mapping.strip():
+        try:
+            audio_mapping_dict = json.loads(raw_audio_mapping)
+        except json.JSONDecodeError:
+            warnings.append("GetAudioMapping() returned non-JSON string.")
+    elif isinstance(raw_audio_mapping, dict):
+        audio_mapping_dict = raw_audio_mapping
+
+    # Guard frame bounds against Resolve's observed clip length (tolerate <= 2 frame HEVC tail delta)
+    effective_ranges: list[dict[str, Any]] = []
+    for r in requested_ranges:
+        s_f = int(r["start_frame"])
+        e_f = int(r["end_frame"])
+        if total_frames > 0 and e_f > total_frames:
+            if e_f - total_frames <= 3 and total_frames > s_f:
+                warnings.append(
+                    f"Clamped clip {r.get('label', '')} end_frame {e_f} -> {total_frames} "
+                    "to match Resolve's observed clip frame count."
+                )
+                e_f = total_frames
+            else:
+                return {
+                    "success": False,
+                    "resolve_info": resolve_info,
+                    "project_name": project_name,
+                    "clip_properties": clip_props,
+                    "raw_audio_mapping": audio_mapping_dict,
+                    "error": (
+                        f"Clip {r.get('label', '')} range [{s_f}, {e_f}) exceeds "
+                        f"Resolve observed clip duration ({total_frames} frames)."
+                    ),
+                }
+        effective_ranges.append(
+            {"start_frame": s_f, "end_frame": e_f, "label": str(r.get("label", ""))}
+        )
+
+    # Match timeline FPS and resolution to the source recording before creating timeline
+    fps_str = str(clip_props.get("FPS", "") or "").strip()
+    if fps_str:
+        if not project.SetSetting("timelineFrameRate", fps_str):
+            warnings.append(f"Could not set timelineFrameRate='{fps_str}'; using project default.")
+    if width > 0 and height > 0:
+        project.SetSetting("timelineResolutionWidth", str(width))
+        project.SetSetting("timelineResolutionHeight", str(height))
+
+    timeline = media_pool.CreateEmptyTimeline(timeline_name)
+    if timeline is None:
+        return {
+            "success": False,
+            "resolve_info": resolve_info,
+            "project_name": project_name,
+            "error": f"CreateEmptyTimeline('{timeline_name}') returned None.",
+        }
+    project.SetCurrentTimeline(timeline)
+    timeline.SetTrackName("video", 1, "V1_RoughCut")
+
+    # Prepare multi-track audio lanes with Phase 1 role names
+    plan_by_idx = {
+        int(p["track_index"]): p for p in audio_track_plans if "track_index" in p
+    }
+    track_mapping = audio_mapping_dict.get("track_mapping") or {}
+    source_audio_tracks = sorted(
+        ((int(k), v) for k, v in track_mapping.items() if str(k).isdigit()),
+        key=lambda item: item[0],
+    )
+    if source_audio_tracks:
+        existing_audio_count = int(timeline.GetTrackCount("audio") or 0)
+        for track_idx, track_meta in source_audio_tracks:
+            subtype = _map_audio_subtype(str(track_meta.get("type", "Stereo")))
+            if track_idx > existing_audio_count:
+                timeline.AddTrack("audio", subtype)
+                existing_audio_count += 1
+            planned = plan_by_idx.get(track_idx)
+            t_name = (
+                str(planned.get("resolve_track_name"))
+                if planned and planned.get("resolve_track_name")
+                else f"Source_A{track_idx}"
+            )
+            timeline.SetTrackName("audio", track_idx, t_name)
+
+    # Append all validated clips using half-open [startFrame, endFrame)
+    clip_infos = [
+        {
+            "mediaPoolItem": clip,
+            "startFrame": int(r["start_frame"]),
+            "endFrame": int(r["end_frame"]),
+        }
+        for r in effective_ranges
+    ]
+    appended_items = media_pool.AppendToTimeline(clip_infos)
+    if not appended_items:
+        return {
+            "success": False,
+            "resolve_info": resolve_info,
+            "project_name": project_name,
+            "timeline_name": timeline_name,
+            "clip_properties": clip_props,
+            "raw_audio_mapping": audio_mapping_dict,
+            "error": "MediaPool.AppendToTimeline returned empty/None.",
+        }
+
+    # Non-destructively disable redundant OBS full-mix / duplicate / silent tracks
+    muted_tracks: list[int] = []
+    for track_idx, planned in sorted(plan_by_idx.items()):
+        if not planned.get("enabled_on_timeline", True):
+            try:
+                ok = timeline.SetTrackEnable("audio", track_idx, False)
+                if ok:
+                    muted_tracks.append(track_idx)
+                else:
+                    warnings.append(
+                        f"Resolve SetTrackEnable('audio', {track_idx}, False) returned False."
+                    )
+            except Exception as exc:
+                warnings.append(f"Could not disable audio track A{track_idx}: {exc}")
+
+    # Apply editorial timeline markers (0-based frame offset from timeline start)
+    markers_applied = 0
+    for mk in marker_specs:
+        try:
+            ok = timeline.AddMarker(
+                int(mk["frame_offset"]),
+                str(mk.get("color", "Blue")),
+                str(mk.get("name", "Cut")),
+                str(mk.get("note", "")),
+                int(mk.get("duration_frames", 1)),
+            )
+            if ok:
+                markers_applied += 1
+        except Exception as exc:
+            warnings.append(f"AddMarker failed at offset {mk.get('frame_offset')}: {exc}")
+
+    tracks, timeline_items = _collect_timeline_snapshot(timeline)
+    timeline_start = int(timeline.GetStartFrame() or 0)
+    timeline_end = int(timeline.GetEndFrame() or 0)
+    project_manager.SaveProject()
+
+    return {
+        "success": True,
+        "resolve_info": resolve_info,
+        "project_name": project_name,
+        "timeline_name": timeline_name,
+        "clip_properties": clip_props,
+        "raw_audio_mapping": audio_mapping_dict,
+        "effective_ranges": effective_ranges,
+        "timeline_start_frame": timeline_start,
+        "timeline_end_frame": timeline_end,
+        "tracks": tracks,
+        "timeline_items": timeline_items,
+        "markers_requested": len(marker_specs),
+        "markers_applied": markers_applied,
+        "muted_audio_tracks": muted_tracks,
+        "warnings": warnings,
+        "error": None,
+    }
+
+
 def main() -> int:
     try:
         raw_input = sys.stdin.read()
@@ -482,6 +720,8 @@ def main() -> int:
             result = _handle_phase0_demo(request)
         elif action == "import_fcpxml":
             result = _handle_import_fcpxml(request)
+        elif action == "execute_rough_cut":
+            result = _handle_rough_cut(request)
         else:
             result = {"success": False, "error": f"Unknown bridge action: {action!r}"}
         _emit(result)
