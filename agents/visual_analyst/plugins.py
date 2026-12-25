@@ -132,7 +132,7 @@ class GenericGameplayPlugin(VisualDetectorPlugin):
                     )
                 )
 
-        # 4. Visual action bursts (sustained high motion/activity — do_not_fragment=True!)
+        # 4. Visual action bursts (distinguish real combat/HUD turbulence from smooth map sprinting)
         action_runs = _group_boolean_runs(
             timeline,
             lambda p: p.motion_score >= cfg.action_motion_threshold
@@ -146,6 +146,12 @@ class GenericGameplayPlugin(VisualDetectorPlugin):
             if (end_t - start_t) >= max(1.0, step * 2):
                 peak_idx = max(run, key=lambda i: timeline[i].visual_activity)
                 peak_pt = timeline[peak_idx]
+                max_hud = max(timeline[i].hud_change_score for i in run)
+                # Protect true combat/intense arcs; leave smooth open-world sprinting trimmable
+                is_combat_protected = (
+                    max_hud >= cfg.hud_change_threshold * 1.15
+                    or peak_pt.visual_activity >= 0.72
+                )
                 events.append(
                     VisualEvent(
                         event_type="visual_action_burst",
@@ -154,9 +160,13 @@ class GenericGameplayPlugin(VisualDetectorPlugin):
                         peak_seconds=peak_pt.time_seconds,
                         confidence=_clamp01(0.60 + 0.35 * peak_pt.visual_activity),
                         intensity=peak_pt.visual_activity,
-                        do_not_fragment=True,
+                        do_not_fragment=is_combat_protected,
                         plugin_name=self.name,
-                        reason=f"Sustained high visual motion/action (peak_motion={peak_pt.motion_score:.2f}, activity={peak_pt.visual_activity:.2f}).",
+                        reason=(
+                            f"Sustained {'combat/HUD' if is_combat_protected else 'movement'} motion "
+                            f"(peak_motion={peak_pt.motion_score:.2f}, activity={peak_pt.visual_activity:.2f}, "
+                            f"max_hud={max_hud:.2f})."
+                        ),
                     )
                 )
 
@@ -201,8 +211,10 @@ class FpsHudPlugin(VisualDetectorPlugin):
     name = "fps_hud"
 
     _KEYWORDS = re.compile(
-        r"\b(VICTORY|DEFEAT|CLUTCH|ACE|ELIMINATED|KILL|HEADSHOT|BOSS|ROUND\s+WON|"
-        r"MATCH\s+POINT|ACHIEVEMENT|LEVEL\s+UP|MISSION\s+COMPLETE|KNOCKED|REVIVE|WINNER)\b",
+        r"\b(VICTORY|DEFEAT|DEFEATED|CLUTCH|ACE|ELIMINATED|KILL|HEADSHOT|BOSS|ROUND\s+WON|"
+        r"MATCH\s+POINT|ACHIEVEMENT|LEVEL\s+UP|MISSION\s+COMPLETE|KNOCKED|REVIVE|RESCUE|WINNER|"
+        r"NIGHTLORD|NIGHT\s+REIGN|DAY\s+[123]|NIGHT\s+[123]|GREAT\s+ENEMY|ENEMY\s+FELLED|"
+        r"FELLED|DEMIGOD|LEGEND|SLAIN|YOU\s+DIED|TRICEPHALOS|GLADIUS|LIBRA|CALLIGO|ULTIMATE)\b",
         re.IGNORECASE,
     )
 

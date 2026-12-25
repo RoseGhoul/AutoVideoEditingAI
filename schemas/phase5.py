@@ -20,8 +20,25 @@ class ProfileWeights(BaseModel):
     cross_modal_synergy: float = Field(default=0.20, ge=0.0, le=2.0)
 
 
+class CreativeTasteConfig(BaseModel):
+    """Profile-specific Taste Rules controlling meme/SFX restraint, cooldowns, and forbidden contexts."""
+
+    allow_sfx: bool = True
+    allow_memes: bool = True
+    max_sfx_per_minute: float = Field(default=2.5, ge=0.0, le=20.0)
+    max_memes_per_minute: float = Field(default=1.0, ge=0.0, le=10.0)
+    sfx_cooldown_seconds: float = Field(default=12.0, ge=1.0, le=120.0)
+    same_asset_cooldown_seconds: float = Field(default=90.0, ge=5.0, le=600.0)
+    min_match_score: float = Field(default=0.40, ge=0.05, le=1.2)
+    max_sfx_duration_seconds: float = Field(default=4.5, ge=0.5, le=20.0)
+    never_place_during: list[str] = Field(
+        default_factory=lambda: ["cutscene", "tutorial_step", "whisper_tension"]
+    )
+    youtube_safe_only: bool = True
+
+
 class EditingProfile(BaseModel):
-    """Configurable editing profile including immersion and cut-density guardrails."""
+    """Configurable editing profile including immersion, cut-density, and creative taste guardrails."""
 
     name: str
     display_name: str = ""
@@ -37,6 +54,7 @@ class EditingProfile(BaseModel):
     preserve_do_not_fragment: bool = True
     weights: ProfileWeights = Field(default_factory=ProfileWeights)
     visual_plugins: list[str] = Field(default_factory=lambda: ["generic_gameplay", "fps_hud"])
+    creative_taste: CreativeTasteConfig = Field(default_factory=CreativeTasteConfig)
 
 
 class UnifiedTimelineEvent(BaseModel):

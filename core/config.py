@@ -163,12 +163,14 @@ class PrivacyConfig(BaseModel):
 
 
 class TranscriptionConfig(BaseModel):
-    model_size: str = "small"
+    model_size: str = "medium"
     device: Literal["auto", "cuda", "cpu"] = "auto"
-    compute_type: str = "auto"
+    compute_type: str = "int8_float16"
     min_cuda_free_vram_mb: int = Field(default=1800, ge=512, le=24576)
     cpu_threads: int = Field(default=8, ge=1, le=64)
+    task: Literal["translate", "transcribe"] = "translate"
     language: str = "auto"
+    extraction_passes: int = Field(default=3, ge=1, le=3)
     beam_size: int = Field(default=5, ge=1, le=10)
     word_timestamps: bool = True
     vad_filter: bool = True
@@ -176,7 +178,15 @@ class TranscriptionConfig(BaseModel):
     vad_min_speech_duration_ms: int = Field(default=250, ge=50, le=5000)
     vad_min_silence_duration_ms: int = Field(default=500, ge=100, le=10000)
     vad_speech_pad_ms: int = Field(default=200, ge=0, le=2000)
-    condition_on_previous_text: bool = True
+    condition_on_previous_text: bool = False
+    no_speech_threshold: float = Field(default=0.6, ge=0.0, le=1.0)
+    hallucination_silence_threshold: float = Field(default=0.0, ge=0.0, le=10.0)
+    initial_prompt: str = ""
+    english_gaming_prompt: str = (
+        "Gaming commentary in English and Hindi translated to natural English. "
+        "Terms: boss, attack power, lightning attack power, holy attack power, fire damage, "
+        "staff, sword, shield, HP, parry, dodge, flask, heal, revive, ultimate, clutch, one-shot, TPing."
+    )
 
 
 class AudioAnalysisConfig(BaseModel):
@@ -190,7 +200,7 @@ class AudioAnalysisConfig(BaseModel):
     energy_z_scream: float = Field(default=2.2, ge=1.0, le=6.0)
     pitch_semitones_excitement: float = Field(default=2.5, ge=0.5, le=12.0)
     pitch_semitones_scream: float = Field(default=5.0, ge=1.5, le=18.0)
-    laughter_mod_threshold: float = Field(default=0.35, ge=0.1, le=1.0)
+    laughter_mod_threshold: float = Field(default=0.55, ge=0.1, le=1.0)
     game_impact_flux_z: float = Field(default=2.5, ge=1.0, le=8.0)
     game_action_intensity_threshold: float = Field(default=0.62, ge=0.2, le=0.95)
     min_event_duration_seconds: float = Field(default=0.4, ge=0.1, le=5.0)
@@ -233,6 +243,28 @@ class StoryDirectorConfig(BaseModel):
     temperature: float = Field(default=0.2, ge=0.0, le=1.5)
 
 
+class SubtitleVerifierConfig(BaseModel):
+    provider: Literal["auto", "offline", "ollama", "gemini", "openai", "anthropic"] = "auto"
+    model: str = "qwen2.5:3b"
+    batch_size: int = Field(default=14, ge=4, le=40)
+    timeout_seconds: int = Field(default=120, ge=10, le=600)
+
+
+class AssetsConfig(BaseModel):
+    sfx_dirs: list[str] = Field(default_factory=lambda: ["meme/meme_library", "assets/sound_effects"])
+    meme_dirs: list[str] = Field(default_factory=lambda: ["assets/memes", "assets/overlays"])
+    music_dirs: list[str] = Field(default_factory=lambda: ["assets/music"])
+    sqlite_db_filename: str = "asset_library.sqlite3"
+    youtube_safe_default: bool = True
+
+    def resolve_dirs(self, raw_dirs: list[str], project_root: Path) -> list[Path]:
+        resolved: list[Path] = []
+        for entry in raw_dirs:
+            p = Path(entry)
+            resolved.append(p if p.is_absolute() else (project_root / p).resolve())
+        return resolved
+
+
 class AppConfig(BaseModel):
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     ffmpeg: FfmpegConfig = Field(default_factory=FfmpegConfig)
@@ -241,6 +273,8 @@ class AppConfig(BaseModel):
     audio_analysis: AudioAnalysisConfig = Field(default_factory=AudioAnalysisConfig)
     visual_analysis: VisualAnalysisConfig = Field(default_factory=VisualAnalysisConfig)
     story_director: StoryDirectorConfig = Field(default_factory=StoryDirectorConfig)
+    subtitle_verifier: SubtitleVerifierConfig = Field(default_factory=SubtitleVerifierConfig)
+    assets: AssetsConfig = Field(default_factory=AssetsConfig)
     resolve: ResolveConfig = Field(default_factory=ResolveConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     privacy: PrivacyConfig = Field(default_factory=PrivacyConfig)
@@ -331,6 +365,8 @@ def load_config(
         env_overrides["preprocessing"]["vfr_policy"] = merged_env["AVE_VFR_POLICY"].lower()
     if merged_env.get("AVE_WHISPER_MODEL"):
         env_overrides["transcription"]["model_size"] = merged_env["AVE_WHISPER_MODEL"]
+    if merged_env.get("AVE_WHISPER_LANGUAGE"):
+        env_overrides["transcription"]["language"] = merged_env["AVE_WHISPER_LANGUAGE"].lower()
     if merged_env.get("AVE_WHISPER_DEVICE"):
         env_overrides["transcription"]["device"] = merged_env["AVE_WHISPER_DEVICE"].lower()
     if merged_env.get("AVE_LLM_PROVIDER"):

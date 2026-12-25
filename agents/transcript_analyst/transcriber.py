@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -20,11 +21,28 @@ from core.resource_manager import (
 )
 from schemas.phase2 import (
     TrackTranscript,
+    TranscriptPassResult,
     TranscriptSegment,
     TranscriptWord,
 )
 
 logger = logging.getLogger("ave.transcript.engine")
+
+_SILENCE_HALLUCINATION_RE = re.compile(
+    r"^(thank you( very much| for watching| so much)?|thanks for watching|"
+    r"please subscribe|subscribe|like and subscribe|you|bye\.?|mbc news|"
+    r"subtitles by .*|amara\.org)[.!?\s]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_whisper_silence_hallucination(text: str, duration_s: float, no_speech_prob: float) -> bool:
+    cleaned = text.strip()
+    if not cleaned:
+        return True
+    if _SILENCE_HALLUCINATION_RE.match(cleaned) and (duration_s < 0.75 or no_speech_prob > 0.45):
+        return True
+    return False
 
 
 def role_to_speaker_label(track_role: str, track_index: int) -> str:
@@ -75,13 +93,28 @@ class WhisperTranscriber:
             register_nvidia_dll_directories()
         from faster_whisper import WhisperModel
 
+        # Avoid duplicating 1.5GB+ models if already cached in default HuggingFace hub cache
+        local_model_dir = self.models_dir / f"models--Systran--faster-whisper-{self.model_size}"
+        default_hf_dir = (
+            Path.home()
+            / ".cache"
+            / "huggingface"
+            / "hub"
+            / f"models--Systran--faster-whisper-{self.model_size}"
+        )
+        download_root = (
+            None
+            if (default_hf_dir.is_dir() and not local_model_dir.is_dir())
+            else str(self.models_dir)
+        )
+
         t0 = time.perf_counter()
         model = WhisperModel(
             self.model_size,
             device=device,
             compute_type=compute_type,
             cpu_threads=self.cfg.cpu_threads,
-            download_root=str(self.models_dir),
+            download_root=download_root,
         )
         self.load_seconds = round(time.perf_counter() - t0, 3)
         return model
@@ -128,8 +161,12 @@ class WhisperTranscriber:
         audio_track_index: int,
         track_role: str = "unclassified",
         language: str | None = None,
+        task: str | None = None,
+        extra_prompt_terms: list[str] | None = None,
+        custom_prompt: str | None = None,
+        extraction_passes: int | None = None,
     ) -> TrackTranscript:
-        """Run Silero VAD + word-level faster-whisper transcription on a single WAV track."""
+        """Run Silero VAD + 1- or 3-pass word-level faster-whisper extraction on a single WAV track."""
         resolved_wav = wav_path.resolve()
         speaker_label = role_to_speaker_label(track_role, audio_track_index)
 
@@ -150,54 +187,119 @@ class WhisperTranscriber:
         )
 
         lang_setting = (language or self.cfg.language or "auto").strip()
-        whisper_lang = None if lang_setting.lower() == "auto" else lang_setting
+        eff_task = (task or self.cfg.task or "translate").strip().lower()
+        whisper_lang = None if lang_setting.lower() in ("auto", "hinglish") else lang_setting
+        num_passes = extraction_passes if extraction_passes is not None else self.cfg.extraction_passes
+        num_passes = max(1, min(3, int(num_passes)))
+
+        # Build the 1- or 3-pass decoding schedule (reusing the same loaded GPU model & VAD!):
+        # Pass 1: auto-detect translate (beam=5, temp=0.0) -> strong on mixed English + gaming terms
+        # Pass 2: explicit Hindi->English translate (beam=3, temp=0.0) -> catches Hindi/Hinglish clauses Pass 1 misses
+        # Pass 3: English verbatim (beam=3, temp=0.2) -> anchors exact English gaming callouts & catches hallucinations
+        pass_specs: list[tuple[str, str, str | None, int, float]] = [
+            ("auto_translate" if eff_task == "translate" else "primary_transcribe", eff_task, whisper_lang, self.cfg.beam_size, 0.0),
+        ]
+        if num_passes >= 2:
+            pass_specs.append(("hindi_translate", "translate", "hi", max(3, self.cfg.beam_size - 2), 0.0))
+        if num_passes >= 3:
+            pass_specs.append(("en_gaming_verbatim", "transcribe", "en", max(3, self.cfg.beam_size - 2), 0.2))
 
         model = self.ensure_loaded()
 
-        t0 = time.perf_counter()
-        try:
-            segments_out, detected_lang, lang_prob = self._run_whisper(
-                model=model,
-                audio_samples=samples,
-                audio_track_index=audio_track_index,
-                track_role=track_role,
-                speaker_label=speaker_label,
-                whisper_lang=whisper_lang,
+        t0_all = time.perf_counter()
+        pass_results: list[TranscriptPassResult] = []
+        primary_segments: list[TranscriptSegment] = []
+        detected_lang = ""
+        lang_prob = 0.0
+
+        for p_idx, (p_name, p_task, p_lang, p_beam, p_temp) in enumerate(pass_specs, start=1):
+            logger.info(
+                "Whisper pass %d/%d [%s] on A%d (task=%s, lang=%s, beam=%d, temp=%.1f)...",
+                p_idx,
+                len(pass_specs),
+                p_name,
+                audio_track_index,
+                p_task,
+                p_lang or "auto",
+                p_beam,
+                p_temp,
             )
-        except RuntimeError as exc:
-            if self.selection.resolved_device == "cuda":
-                warn = (
-                    f"CUDA inference failed on track A{audio_track_index} ({exc}); "
-                    "falling back to CPU int8 and retrying track."
-                )
-                logger.warning(warn)
-                self.warnings.append(warn)
-                self.close()
-                self.selection = self.selection.model_copy(
-                    update={
-                        "resolved_device": "cpu",
-                        "compute_type": "int8",
-                        "reason": f"Runtime CUDA inference fallback: {exc}",
-                    }
-                )
-                model = self.ensure_loaded()
-                t0 = time.perf_counter()
-                segments_out, detected_lang, lang_prob = self._run_whisper(
+            tp0 = time.perf_counter()
+            try:
+                segs, d_lang, l_prob = self._run_whisper(
                     model=model,
                     audio_samples=samples,
                     audio_track_index=audio_track_index,
                     track_role=track_role,
                     speaker_label=speaker_label,
-                    whisper_lang=whisper_lang,
+                    whisper_lang=p_lang,
+                    task=p_task,
+                    extra_prompt_terms=extra_prompt_terms,
+                    custom_prompt=custom_prompt,
+                    beam_size=p_beam,
+                    temperature=p_temp,
                 )
-            else:
-                raise
+            except RuntimeError as exc:
+                if self.selection.resolved_device == "cuda":
+                    warn = (
+                        f"CUDA inference failed on track A{audio_track_index} ({exc}); "
+                        "falling back to CPU int8 and retrying pass."
+                    )
+                    logger.warning(warn)
+                    self.warnings.append(warn)
+                    self.close()
+                    self.selection = self.selection.model_copy(
+                        update={
+                            "resolved_device": "cpu",
+                            "compute_type": "int8",
+                            "reason": f"Runtime CUDA inference fallback: {exc}",
+                        }
+                    )
+                    model = self.ensure_loaded()
+                    tp0 = time.perf_counter()
+                    segs, d_lang, l_prob = self._run_whisper(
+                        model=model,
+                        audio_samples=samples,
+                        audio_track_index=audio_track_index,
+                        track_role=track_role,
+                        speaker_label=speaker_label,
+                        whisper_lang=p_lang,
+                        task=p_task,
+                        extra_prompt_terms=extra_prompt_terms,
+                        custom_prompt=custom_prompt,
+                        beam_size=p_beam,
+                        temperature=p_temp,
+                    )
+                else:
+                    raise
 
-        elapsed = round(time.perf_counter() - t0, 3)
+            p_elapsed = round(time.perf_counter() - tp0, 3)
+            p_words = sum(len(s.words) if s.words else len(s.text.split()) for s in segs)
+            pass_results.append(
+                TranscriptPassResult(
+                    pass_index=p_idx,
+                    pass_name=p_name,
+                    task=p_task,
+                    language=p_lang or "auto",
+                    beam_size=p_beam,
+                    temperature=p_temp,
+                    detected_language=d_lang,
+                    language_probability=round(l_prob, 4),
+                    segments=segs,
+                    word_count=p_words,
+                    elapsed_seconds=p_elapsed,
+                )
+            )
+            if p_idx == 1:
+                primary_segments = segs
+                detected_lang = d_lang
+                lang_prob = l_prob
+
+        elapsed = round(time.perf_counter() - t0_all, 3)
         duration = vad_summary.total_duration_seconds
         rtf = round(elapsed / duration, 4) if duration > 0 else 0.0
         word_count = sum(
-            len(seg.words) if seg.words else len(seg.text.split()) for seg in segments_out
+            len(seg.words) if seg.words else len(seg.text.split()) for seg in primary_segments
         )
 
         return TrackTranscript(
@@ -209,7 +311,8 @@ class WhisperTranscriber:
             detected_language=detected_lang,
             language_probability=round(lang_prob, 4),
             vad=vad_summary,
-            segments=segments_out,
+            segments=primary_segments,
+            extraction_passes=pass_results,
             word_count=word_count,
             elapsed_seconds=elapsed,
             realtime_factor=rtf,
@@ -223,6 +326,11 @@ class WhisperTranscriber:
         track_role: str,
         speaker_label: str,
         whisper_lang: str | None,
+        task: str = "translate",
+        extra_prompt_terms: list[str] | None = None,
+        custom_prompt: str | None = None,
+        beam_size: int | None = None,
+        temperature: float = 0.0,
     ) -> tuple[list[TranscriptSegment], str, float]:
         vad_params = {
             "threshold": self.cfg.vad_threshold,
@@ -230,15 +338,33 @@ class WhisperTranscriber:
             "min_silence_duration_ms": self.cfg.vad_min_silence_duration_ms,
             "speech_pad_ms": self.cfg.vad_speech_pad_ms,
         }
-        raw_segments, info = model.transcribe(
-            audio_samples,
-            language=whisper_lang,
-            beam_size=self.cfg.beam_size,
-            word_timestamps=self.cfg.word_timestamps,
-            vad_filter=self.cfg.vad_filter,
-            vad_parameters=vad_params if self.cfg.vad_filter else None,
-            condition_on_previous_text=self.cfg.condition_on_previous_text,
-        )
+        prompt = (custom_prompt or self.cfg.initial_prompt or "").strip()
+        if not prompt:
+            prompt = self.cfg.english_gaming_prompt.strip()
+        if extra_prompt_terms:
+            dedup_terms = [t.strip() for t in extra_prompt_terms if t.strip()][:14]
+            if dedup_terms:
+                prompt = f"{prompt} Context terms: {', '.join(dedup_terms)}.".strip()
+
+        transcribe_kwargs: dict[str, Any] = {
+            "task": task,
+            "language": whisper_lang,
+            "beam_size": beam_size or self.cfg.beam_size,
+            "temperature": temperature,
+            "word_timestamps": self.cfg.word_timestamps,
+            "vad_filter": self.cfg.vad_filter,
+            "vad_parameters": vad_params if self.cfg.vad_filter else None,
+            "condition_on_previous_text": self.cfg.condition_on_previous_text,
+            "no_speech_threshold": self.cfg.no_speech_threshold,
+            "compression_ratio_threshold": 2.2,
+            "log_prob_threshold": -1.0,
+        }
+        if prompt:
+            transcribe_kwargs["initial_prompt"] = prompt
+        if self.cfg.hallucination_silence_threshold > 0 and task != "translate":
+            transcribe_kwargs["hallucination_silence_threshold"] = self.cfg.hallucination_silence_threshold
+
+        raw_segments, info = model.transcribe(audio_samples, **transcribe_kwargs)
 
         detected_lang = str(getattr(info, "language", "") or "")
         lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
@@ -246,10 +372,15 @@ class WhisperTranscriber:
         parsed_segments: list[TranscriptSegment] = []
         for seg in raw_segments:
             text = (seg.text or "").strip()
-            if not text:
+            s_start = round(max(0.0, float(seg.start)), 4)
+            s_end = round(max(float(seg.start), float(seg.end)), 4)
+            ns_prob = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+            if _is_whisper_silence_hallucination(text, s_end - s_start, ns_prob):
                 continue
+
             words: list[TranscriptWord] = []
             for w in getattr(seg, "words", None) or []:
+                w_prob = max(0.0, min(1.0, float(getattr(w, "probability", 0.0) or 0.0)))
                 w_text = (w.word or "").strip()
                 if not w_text:
                     continue
@@ -258,9 +389,7 @@ class WhisperTranscriber:
                         word=w_text,
                         start=round(max(0.0, float(w.start)), 4),
                         end=round(max(float(w.start), float(w.end)), 4),
-                        probability=round(
-                            max(0.0, min(1.0, float(getattr(w, "probability", 0.0) or 0.0))), 4
-                        ),
+                        probability=round(w_prob, 4),
                     )
                 )
             parsed_segments.append(
@@ -268,19 +397,19 @@ class WhisperTranscriber:
                     track_index=audio_track_index,
                     track_role=track_role,
                     speaker_label=speaker_label,
-                    start=round(max(0.0, float(seg.start)), 4),
-                    end=round(max(float(seg.start), float(seg.end)), 4),
+                    start=s_start,
+                    end=s_end,
                     text=text,
                     words=words,
                     avg_logprob=round(float(getattr(seg, "avg_logprob", 0.0) or 0.0), 4),
-                    no_speech_prob=round(float(getattr(seg, "no_speech_prob", 0.0) or 0.0), 4),
+                    no_speech_prob=round(ns_prob, 4),
                     compression_ratio=round(
                         float(getattr(seg, "compression_ratio", 0.0) or 0.0), 4
                     ),
-                    language=detected_lang,
+                    language="en" if task == "translate" else detected_lang,
                 )
             )
-        return parsed_segments, detected_lang, lang_prob
+        return parsed_segments, ("en" if task == "translate" else detected_lang), lang_prob
 
     def close(self) -> None:
         """Explicitly release CTranslate2 model handles and reclaim memory/VRAM."""

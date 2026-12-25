@@ -28,6 +28,7 @@ from schemas.phase0 import (
 )
 from schemas.phase7 import EditDecisionManifest, RoughCutExecutionReport
 from schemas.phase8 import ResolveSubtitleImportResult
+from schemas.phase9 import CreativePlacementDecision, ResolveCreativeImportResult
 
 logger = logging.getLogger("ave.resolve.bridge")
 
@@ -591,3 +592,20 @@ class ResolveBridgeClient:
             }
         )
         return ResolveSubtitleImportResult.model_validate(raw)
+
+    def attach_creative_assets(
+        self,
+        placements: list[CreativePlacementDecision],
+        expected_project_name: str | None = None,
+        expected_timeline_name: str | None = None,
+    ) -> ResolveCreativeImportResult:
+        """Import selected Phase 9 SFX & meme assets onto dedicated editable Resolve tracks."""
+        raw = self._invoke(
+            {
+                "action": "attach_creative_assets",
+                "placements": [p.model_dump() for p in placements],
+                "expected_project_name": expected_project_name,
+                "expected_timeline_name": expected_timeline_name,
+            }
+        )
+        return ResolveCreativeImportResult.model_validate(raw)

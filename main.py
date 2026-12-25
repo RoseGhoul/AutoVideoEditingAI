@@ -1,4 +1,4 @@
-"""CLI entry point for Auto Video Editing AI (Phases 0–8)."""
+"""CLI entry point for Auto Video Editing AI (Phases 0–9)."""
 
 from __future__ import annotations
 
@@ -9,9 +9,11 @@ from datetime import datetime
 from pathlib import Path
 
 from agents.audio_analyst.pipeline import analyze_audio_intelligence
+from agents.comedy_director.pipeline import run_creative_sfx_pipeline, sync_project_asset_library
 from agents.story_director.pipeline import direct_story
 from agents.subtitle_designer.pipeline import generate_subtitles
 from agents.subtitle_designer.styles import SUBTITLE_STYLES
+from agents.subtitle_verifier.pipeline import verify_transcript_pipeline
 from agents.transcript_analyst.benchmark import benchmark_whisper_hardware
 from agents.transcript_analyst.pipeline import transcribe_media
 from agents.visual_analyst.pipeline import analyze_visual_intelligence
@@ -390,7 +392,9 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
             model_size=args.model,
             device=args.device,
             compute_type=args.compute_type,
+            task=args.task,
             language=args.language,
+            extraction_passes=args.passes,
             track_indices=track_indices,
             track_role_overrides=overrides or None,
             force=args.force,
@@ -910,6 +914,9 @@ def cmd_rough_cut(args: argparse.Namespace) -> int:
             project_root=root,
             profile_name=args.profile,
             style_name=args.subtitle_style,
+            whisper_model=args.whisper_model,
+            task=args.task,
+            language=args.language,
             edm_override=edm,
             apply_to_resolve=not args.dry_run,
             resolve_project_name=report.project_name,
@@ -920,7 +927,8 @@ def cmd_rough_cut(args: argparse.Namespace) -> int:
         )
         print("=== Phase 8 Attached Subtitles ===")
         print(
-            f"Style / Cues    : {sub_manifest.style_name} | {len(sub_manifest.cues)} cues "
+            f"Style / Cues    : {sub_manifest.style_name} (EN verified={sub_manifest.verified_context_used}, "
+            f"laughs={sub_manifest.laughs_injected}) | {len(sub_manifest.cues)} cues "
             f"(words retained={sub_manifest.retained_words}/{sub_manifest.total_source_words}, "
             f"highlighted={sub_manifest.highlighted_word_count}) | sync_valid={sub_manifest.sync_validation.is_valid}"
         )
@@ -934,6 +942,41 @@ def cmd_rough_cut(args: argparse.Namespace) -> int:
             )
             for rw in ri.warnings:
                 print(f"  - {rw}")
+
+    if args.with_sfx and report.success:
+        sfx_manifest = run_creative_sfx_pipeline(
+            source_path=video_path,
+            config=config,
+            project_root=root,
+            profile_name=args.profile,
+            edm_override=edm,
+            youtube_safe_only=False if args.allow_explicit else None,
+            apply_to_resolve=not args.dry_run,
+            resolve_project_name=report.project_name,
+            resolve_timeline_name=report.timeline_name,
+            ocr_enabled=False if args.no_ocr else None,
+            track_role_overrides=overrides or None,
+            force=True,
+        )
+        print("=== Phase 9 Attached Memes & SFX ===")
+        print(
+            f"Library / Beats : {sfx_manifest.library_total_assets} assets | "
+            f"{sfx_manifest.candidate_beats_evaluated} beats -> "
+            f"sfx={sfx_manifest.placed_sfx_count}, memes={sfx_manifest.placed_meme_count}, "
+            f"skipped={sfx_manifest.skipped_beat_count} ({sfx_manifest.effective_sfx_per_minute:.1f}/min)"
+        )
+        for dec in [d for d in sfx_manifest.decisions if d.action == "place"][:10]:
+            print(
+                f"  [{dec.decision_id}] {dec.output_start_seconds:6.2f}s "
+                f"-> {dec.asset_title} (score={dec.match_score:.2f}) — {dec.reason}"
+            )
+        if sfx_manifest.resolve_import and sfx_manifest.resolve_import.attempted:
+            ri = sfx_manifest.resolve_import
+            print(
+                f"Resolve Import  : sfx_track={ri.sfx_track_name} | "
+                f"sfx_placed={ri.sfx_placed}/{ri.sfx_requested} | "
+                f"memes_placed={ri.memes_placed}/{ri.memes_requested} | error={ri.error}"
+            )
     return 0 if report.success else 1
 
 
@@ -962,6 +1005,12 @@ def cmd_subtitles(args: argparse.Namespace) -> int:
             project_root=root,
             profile_name=args.profile,
             style_name=args.style,
+            whisper_model=args.whisper_model,
+            task=args.task,
+            language=args.language,
+            force_transcribe=args.force_transcribe,
+            verifier_provider=args.verifier_provider,
+            verifier_model=args.verifier_model,
             target_duration_seconds=args.target_duration,
             apply_to_resolve=args.apply_resolve,
             resolve_project_name=args.project_name,
@@ -1016,10 +1065,186 @@ def cmd_subtitles(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_verify_subtitles(args: argparse.Namespace) -> int:
+    root = get_project_root()
+    config = load_config(project_root=root)
+    logger = setup_logging(config, root)
+
+    video_path = Path(args.video)
+    if not video_path.is_absolute():
+        video_path = (root / video_path).resolve()
+    if not video_path.is_file():
+        logger.error("Input video not found: %s", video_path)
+        return 2
+
+    try:
+        overrides = parse_track_roles_arg(args.track_roles)
+    except ValueError as exc:
+        logger.error("Invalid --track-roles argument: %s", exc)
+        return 2
+
+    try:
+        report = verify_transcript_pipeline(
+            source_path=video_path,
+            config=config,
+            project_root=root,
+            provider_override=args.provider,
+            model_override=args.model,
+            ocr_enabled=False if args.no_ocr else None,
+            track_role_overrides=overrides or None,
+            force=args.force,
+        )
+    except Exception as exc:
+        logger.error("Subtitle verification failed: %s", exc)
+        return 1
+
+    if args.json:
+        print(report.model_dump_json(indent=2))
+        return 0
+
+    print("=== Subtitle Verifier Agent Report ===")
+    print(f"Media ID        : {report.media_id} (cache_hit={report.cache_hit})")
+    print(f"Game / Topic    : {report.game_or_topic} (pack={report.game_pack_id}, mode={report.verifier_mode}, passes={report.extraction_passes_reconciled})")
+    print(f"Glossary        : {', '.join(report.glossary_terms[:15])}")
+    print(
+        f"Summary         : {report.verified_segments_count}/{report.total_segments} verified | "
+        f"dropped={report.dropped_hallucination_count} | repairs={report.repairs_applied} | "
+        f"expressions={report.expressions_injected} | sfx_eligible={report.sfx_eligible_count} | "
+        f"elapsed={report.elapsed_seconds:.2f}s"
+    )
+    sfx_segs = [s for s in report.segments if not s.was_dropped and s.sfx_eligible]
+    if sfx_segs:
+        print("SFX-Eligible Context Moments (first 12):")
+        for s in sfx_segs[:12]:
+            print(
+                f"  [{s.segment_id}] {s.start:6.1f}s–{s.end:6.1f}s ({s.intent:14s}, tone={s.sfx_tone}): "
+                f"{s.verified_text[:90]}"
+            )
+    return 0
+
+
+def cmd_index_assets(args: argparse.Namespace) -> int:
+    root = get_project_root()
+    config = load_config(project_root=root)
+    setup_logging(config, root)
+
+    library = sync_project_asset_library(config, root)
+    all_assets = library.list_assets()
+    by_tone: dict[str, int] = {}
+    explicit_count = 0
+    for a in all_assets:
+        by_tone[a.emotional_tone] = by_tone.get(a.emotional_tone, 0) + 1
+        if a.explicit_language:
+            explicit_count += 1
+
+    print("=== Phase 9 Meme & SFX Asset Library ===")
+    print(f"SQLite Index    : {library.db_path}")
+    print(f"Total Assets    : {len(all_assets)} (youtube_safe={len(all_assets) - explicit_count}, explicit={explicit_count})")
+    print(f"By Tone         : {dict(sorted(by_tone.items(), key=lambda kv: -kv[1]))}")
+
+    if args.search:
+        hits = library.search(
+            query=args.search,
+            category=args.category,
+            youtube_safe_only=not args.allow_explicit,
+            top_k=args.top_k,
+        )
+        print(f"Semantic Search : {args.search!r} (top {len(hits)}):")
+        for h in hits:
+            a = h.asset
+            print(
+                f"  - [{a.asset_id}] {a.title:36s} | tone={a.emotional_tone:14s} | "
+                f"dur={a.duration_seconds:4.2f}s | score={h.total_score:.2f} ({h.match_reason})"
+            )
+    return 0
+
+
+def cmd_add_sfx(args: argparse.Namespace) -> int:
+    root = get_project_root()
+    config = load_config(project_root=root)
+    logger = setup_logging(config, root)
+
+    video_path = Path(args.video)
+    if not video_path.is_absolute():
+        video_path = (root / video_path).resolve()
+    if not video_path.is_file():
+        logger.error("Input video not found: %s", video_path)
+        return 2
+
+    try:
+        overrides = parse_track_roles_arg(args.track_roles)
+    except ValueError as exc:
+        logger.error("Invalid --track-roles argument: %s", exc)
+        return 2
+
+    try:
+        manifest = run_creative_sfx_pipeline(
+            source_path=video_path,
+            config=config,
+            project_root=root,
+            profile_name=args.profile,
+            target_duration_seconds=args.target_duration,
+            youtube_safe_only=False if args.allow_explicit else None,
+            apply_to_resolve=args.apply_resolve,
+            resolve_project_name=args.project_name,
+            resolve_timeline_name=args.timeline_name,
+            ocr_enabled=False if args.no_ocr else None,
+            track_role_overrides=overrides or None,
+            force=args.force,
+        )
+    except Exception as exc:
+        logger.error("Phase 9 Comedy & Creative Director failed: %s", exc)
+        return 1
+
+    if args.json:
+        print(manifest.model_dump_json(indent=2))
+        return 0
+
+    print("=== Phase 9 Meme & Sound-Effect Intelligence Result ===")
+    print(f"Media ID        : {manifest.media_id} (cache_hit={manifest.cache_hit})")
+    print(
+        f"Profile / Safe  : {manifest.profile_name} | youtube_safe_only={manifest.youtube_safe_only} "
+        f"| library={manifest.library_total_assets} assets"
+    )
+    print(
+        f"Summary         : {manifest.candidate_beats_evaluated} beats -> "
+        f"placed_sfx={manifest.placed_sfx_count}, placed_memes={manifest.placed_meme_count}, "
+        f"skipped={manifest.skipped_beat_count} ({manifest.effective_sfx_per_minute:.1f} SFX/min) "
+        f"| elapsed={manifest.elapsed_seconds:.2f}s"
+    )
+    if manifest.decisions:
+        print("Creative Decisions:")
+        for d in manifest.decisions[:18]:
+            if d.action == "place":
+                print(
+                    f"  [{d.decision_id}] PLACE  @{d.output_start_seconds:6.2f}s [{d.clip_id}] "
+                    f"-> {d.asset_title} ({d.target_track_name}, score={d.match_score:.2f})"
+                )
+                print(f"      why: {d.reason}")
+            else:
+                print(
+                    f"  [{d.decision_id}] SKIP   @{d.output_start_seconds:6.2f}s [{d.clip_id}] "
+                    f"— {d.reason}"
+                )
+    if manifest.resolve_import and manifest.resolve_import.attempted:
+        ri = manifest.resolve_import
+        print(
+            f"Resolve Import  : connected={ri.connected} | project={ri.project_name} | "
+            f"timeline={ri.timeline_name} | sfx_track={ri.sfx_track_name} | "
+            f"sfx_placed={ri.sfx_placed}/{ri.sfx_requested} | "
+            f"memes_placed={ri.memes_placed}/{ri.memes_requested} | error={ri.error}"
+        )
+    if manifest.warnings:
+        print("Warnings:")
+        for w in manifest.warnings:
+            print(f"  - {w}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ave",
-        description="Auto Video Editing AI — CLI (Phases 0–8)",
+        description="Auto Video Editing AI — CLI (Phases 0–9)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1067,7 +1292,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_tx.add_argument("--model", default=None, help="Whisper model size (e.g., tiny, base, small, medium, large-v3-turbo)")
     p_tx.add_argument("--device", choices=["auto", "cuda", "cpu"], default=None, help="Compute device")
     p_tx.add_argument("--compute-type", default=None, help="CTranslate2 compute type (auto, float16, int8_float16, int8)")
-    p_tx.add_argument("--language", default=None, help="Language code ('auto', 'en', 'hi', etc.)")
+    p_tx.add_argument("--task", choices=["translate", "transcribe"], default=None, help="Whisper task: 'translate' (default -> English) or 'transcribe'")
+    p_tx.add_argument("--language", default=None, help="Source language code ('auto', 'en', 'hi', etc.)")
+    p_tx.add_argument("--passes", type=int, choices=[1, 2, 3], default=None, help="Number of Whisper extraction passes to reconcile (default from config: 3)")
     p_tx.add_argument("--tracks", default=None, help="Optional comma-separated 1-based audio tracks to transcribe (e.g., '2,3')")
     p_tx.add_argument("--track-roles", default=None, help="Optional Phase 1 track role overrides")
     p_tx.add_argument("--force", action="store_true", help="Bypass transcript cache and re-run")
@@ -1209,6 +1436,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional Phase 8 subtitle style preset when --with-subtitles is used",
     )
+    p_cut.add_argument(
+        "--task",
+        choices=["translate", "transcribe"],
+        default=None,
+        help="Whisper task: 'translate' (default -> English) or 'transcribe'",
+    )
+    p_cut.add_argument("--whisper-model", default=None, help="Optional Whisper model override for subtitles (e.g., medium)")
+    p_cut.add_argument("--language", default=None, help="Optional Whisper source language override (e.g., auto, en, hi)")
+    p_cut.add_argument("--with-sfx", action="store_true", help="Also plan and attach Phase 9 contextual SFX/memes")
+    p_cut.add_argument("--allow-explicit", action="store_true", help="Allow explicit-language SFX/memes (overrides youtube_safe_only)")
     p_cut.add_argument("--json", action="store_true", help="Print full RoughCutExecutionReport as JSON")
     p_cut.set_defaults(func=cmd_rough_cut)
 
@@ -1228,6 +1465,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Subtitle style preset (auto-selected from profile if omitted)",
     )
+    p_sub.add_argument(
+        "--task",
+        choices=["translate", "transcribe"],
+        default=None,
+        help="Whisper task: 'translate' (default -> clean English) or 'transcribe'",
+    )
+    p_sub.add_argument("--whisper-model", default=None, help="Whisper model override (e.g., medium, small, large-v3-turbo)")
+    p_sub.add_argument("--language", default=None, help="Whisper source language mode (e.g., auto, en, hi)")
+    p_sub.add_argument("--verifier-provider", choices=["offline", "ollama", "gemini", "openai", "anthropic"], default=None, help="Optional LLM provider for Subtitle Verifier Agent")
+    p_sub.add_argument("--verifier-model", default=None, help="Optional model name for Subtitle Verifier Agent")
+    p_sub.add_argument("--force-transcribe", action="store_true", help="Re-run Phase 2 Whisper transcription before building subtitles")
     p_sub.add_argument("--target-duration", type=float, default=None, help="Optional target rough-cut duration in seconds")
     p_sub.add_argument("--apply-resolve", action="store_true", help="Import generated .srt into DaVinci Resolve project")
     p_sub.add_argument("--project-name", default=None, help="Target Resolve project name (defaults to active AVE_* project)")
@@ -1237,6 +1485,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_sub.add_argument("--force", action="store_true", help="Bypass Phase 8 subtitle cache")
     p_sub.add_argument("--json", action="store_true", help="Print full SubtitleManifest as JSON")
     p_sub.set_defaults(func=cmd_subtitles)
+
+    p_ver = sub.add_parser(
+        "verify-subtitles",
+        help="Run Subtitle Verifier Agent: repair English/gaming terms, detect [laughs], and develop SFX context",
+    )
+    p_ver.add_argument("--video", required=True, help="Path to raw video recording")
+    p_ver.add_argument("--provider", choices=["offline", "ollama", "gemini", "openai", "anthropic"], default=None, help="Optional LLM verifier provider (default: offline)")
+    p_ver.add_argument("--model", default=None, help="Optional LLM model override")
+    p_ver.add_argument("--no-ocr", action="store_true", help="Disable RapidOCR if Phase 4 has not run yet")
+    p_ver.add_argument("--track-roles", default=None, help="Optional Phase 1 track role overrides")
+    p_ver.add_argument("--force", action="store_true", help="Bypass verifier cache")
+    p_ver.add_argument("--json", action="store_true", help="Print full VerifiedTranscriptReport as JSON")
+    p_ver.set_defaults(func=cmd_verify_subtitles)
+
+    p_idx = sub.add_parser(
+        "index-assets",
+        help="Phase 9: Sync local Meme & SFX folders into SQLite semantic index and test queries",
+    )
+    p_idx.add_argument("--search", default=None, help="Optional semantic query to test (e.g. 'shocked vine boom')")
+    p_idx.add_argument(
+        "--category",
+        choices=["sound_effect", "meme_video", "meme_image", "overlay", "music"],
+        default=None,
+        help="Optional asset category filter",
+    )
+    p_idx.add_argument("--allow-explicit", action="store_true", help="Include explicit-language assets in search")
+    p_idx.add_argument("--top-k", type=int, default=5, help="Max search hits to display (default: 5)")
+    p_idx.set_defaults(func=cmd_index_assets)
+
+    p_sfx = sub.add_parser(
+        "add-sfx",
+        help="Phase 9: Context-aware Meme & Sound-Effect placement with Taste Rules and Resolve track import",
+    )
+    p_sfx.add_argument("--video", required=True, help="Path to raw video recording")
+    p_sfx.add_argument(
+        "--profile",
+        default="gameplay",
+        help=f"Editing profile name or YAML path (available: {', '.join(list_available_profiles(get_project_root()))})",
+    )
+    p_sfx.add_argument("--target-duration", type=float, default=None, help="Optional target rough-cut duration in seconds")
+    p_sfx.add_argument("--allow-explicit", action="store_true", help="Allow explicit-language SFX/memes")
+    p_sfx.add_argument("--apply-resolve", action="store_true", help="Place selected SFX/memes onto editable Resolve tracks")
+    p_sfx.add_argument("--project-name", default=None, help="Target Resolve project name (defaults to active AVE_* project)")
+    p_sfx.add_argument("--timeline-name", default=None, help="Target Resolve timeline name (defaults to active timeline)")
+    p_sfx.add_argument("--no-ocr", action="store_true", help="Disable RapidOCR if Phase 4 has not run yet")
+    p_sfx.add_argument("--track-roles", default=None, help="Optional Phase 1 track role overrides")
+    p_sfx.add_argument("--force", action="store_true", help="Bypass Phase 9 placement cache")
+    p_sfx.add_argument("--json", action="store_true", help="Print full CreativePlacementManifest as JSON")
+    p_sfx.set_defaults(func=cmd_add_sfx)
 
     return parser
 

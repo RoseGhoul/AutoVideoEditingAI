@@ -77,9 +77,19 @@ def analyze_visual_intelligence(
     )
     media_cache_dir = Path(manifest_p1.cache_dir)
 
+    # Auto-scale visual sampling & OCR budget for long VODs (>15 min) so 45-120 min runs stay fast and catch boss banners
+    dur_sec = manifest_p1.duration_seconds
+    auto_fps = config.visual_analysis.sample_fps
+    auto_ocr_max = config.visual_analysis.ocr_max_frames
+    if sample_fps is None and dur_sec > 900.0:
+        auto_fps = min(auto_fps, 1.0)
+    if dur_sec > 900.0:
+        auto_ocr_max = max(auto_ocr_max, min(80, int(dur_sec // 30.0)))
+
     eff_cfg = config.visual_analysis.model_copy(
         update={
-            "sample_fps": sample_fps if sample_fps is not None else config.visual_analysis.sample_fps,
+            "sample_fps": sample_fps if sample_fps is not None else auto_fps,
+            "ocr_max_frames": auto_ocr_max,
             "enabled_plugins": plugins if plugins is not None else list(config.visual_analysis.enabled_plugins),
             "ocr_enabled": ocr_enabled if ocr_enabled is not None else config.visual_analysis.ocr_enabled,
             "extract_keyframes": (

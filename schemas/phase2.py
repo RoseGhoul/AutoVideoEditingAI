@@ -65,6 +65,22 @@ class TranscriptSegment(BaseModel):
     language: str = ""
 
 
+class TranscriptPassResult(BaseModel):
+    """Single Whisper decoding pass result stored for 3-pass consensus verification."""
+
+    pass_index: int = Field(ge=1)
+    pass_name: str
+    task: str = "translate"
+    language: str = "auto"
+    beam_size: int = 5
+    temperature: float = 0.0
+    detected_language: str = ""
+    language_probability: float = Field(default=0.0, ge=0.0, le=1.0)
+    segments: list[TranscriptSegment] = Field(default_factory=list)
+    word_count: int = 0
+    elapsed_seconds: float = 0.0
+
+
 class TrackTranscript(BaseModel):
     """Complete VAD + Whisper transcription output for one extracted audio track."""
 
@@ -77,6 +93,7 @@ class TrackTranscript(BaseModel):
     language_probability: float = Field(default=0.0, ge=0.0, le=1.0)
     vad: VadSummary
     segments: list[TranscriptSegment] = Field(default_factory=list)
+    extraction_passes: list[TranscriptPassResult] = Field(default_factory=list)
     word_count: int = 0
     elapsed_seconds: float = 0.0
     realtime_factor: float = 0.0
@@ -85,7 +102,7 @@ class TrackTranscript(BaseModel):
 class TranscriptManifest(BaseModel):
     """Cached, standardized Phase 2 transcript manifest across all transcribed audio tracks."""
 
-    schema_version: str = "2.0.0"
+    schema_version: str = "2.1.0"
     media_id: str
     created_at: str
     source_path: str
@@ -94,7 +111,11 @@ class TranscriptManifest(BaseModel):
     requested_device: str
     resolved_device: str
     device_reason: str = ""
+    task: str = "translate"
     language_mode: str = "auto"
+    extraction_passes_count: int = Field(default=1, ge=1, le=5)
+    multipass_reconciled: bool = False
+    game_context_pack: str = "generic_gaming"
     vad_enabled: bool = True
     transcribed_track_indices: list[int] = Field(default_factory=list)
     tracks: list[TrackTranscript] = Field(default_factory=list)

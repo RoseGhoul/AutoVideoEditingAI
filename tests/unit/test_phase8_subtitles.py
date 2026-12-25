@@ -17,8 +17,24 @@ from agents.subtitle_designer.remapper import (
     verify_subtitle_sync,
 )
 from agents.subtitle_designer.styles import default_style_for_profile, get_subtitle_style
-from schemas.phase2 import TranscriptManifest, TranscriptSegment, TranscriptWord
-from schemas.phase3 import AcousticEvent, AudioIntelligenceManifest
+from agents.subtitle_verifier.gaming_context import apply_gaming_term_repairs, build_gaming_context
+from agents.subtitle_verifier.verifier import (
+    align_words_to_repaired_text,
+    reconcile_multipass_segments,
+    verify_segment_text,
+    verify_transcript_context,
+)
+from schemas.phase2 import (
+    SpeechInterval,
+    TrackTranscript,
+    TranscriptManifest,
+    TranscriptPassResult,
+    TranscriptSegment,
+    TranscriptWord,
+    VadSummary,
+)
+from schemas.phase3 import AcousticEvent, AudioIntelligenceManifest, AudioTimelinePoint, TrackAudioIntelligence
+from schemas.phase4 import OcrDetection, VisualIntelligenceManifest
 from schemas.phase7 import EditDecisionClip, EditDecisionManifest
 
 
@@ -181,7 +197,7 @@ def test_word_remapping_drops_cuts_and_tags_acoustic_emphasis(tmp_path: Path) ->
     assert len(words) == 8
 
     # Check exact output coordinate remapping
-    assert words[0].word == "wait" and words[0].output_start == 1.0 and words[0].clip_id == "C0001"
+    assert words[0].word.lower() == "wait" and words[0].output_start == 1.0 and words[0].clip_id == "C0001"
     discord_words = [w for w in words if w.speaker_label == "DISCORD"]
     assert len(discord_words) == 3
     assert discord_words[0].output_start == 11.0 and discord_words[0].clip_id == "C0002"
@@ -242,3 +258,372 @@ def test_verify_subtitle_sync_catches_cut_crossing_and_overlap(tmp_path: Path) -
     assert res.is_valid is False
     assert res.overlap_count == 1
     assert res.cut_boundary_crossing_count == 1
+
+
+@pytest.mark.unit
+def test_subtitle_verifier_repairs_gaming_terms_translates_slang_and_injects_laughs(tmp_path: Path) -> None:
+    # 1. Gaming ASR homophones + broken phonetic Hinglish repaired to clean English
+    txt1, drop1, notes1 = verify_segment_text(
+        "laitni aatak pavar and holy aatak pavar, teeping now in 20-30gb",
+        glossary_terms=["Tricephalos", "Commence expedition"],
+        start=10.0,
+        end=13.0,
+    )
+    assert not drop1
+    assert "lightning attack power" in txt1.lower()
+    assert "holy attack power" in txt1.lower()
+    assert "TPing" in txt1
+    assert "20-30 GB" in txt1
+    assert notes1
+
+    # 2. OCR-anchored term repair ("press comments" -> "press Commence")
+    txt2, drop2, _ = verify_segment_text(
+        "hey press comments now bhai",
+        glossary_terms=["Commence expedition"],
+        start=14.0,
+        end=16.0,
+    )
+    assert not drop2
+    assert "Commence" in txt2
+    assert "bro" in txt2.lower() and "bhai" not in txt2.lower()
+
+    # 3. Residual Hinglish slang translated into natural English (NOT Hinglish)
+    txt3, drop3, _ = verify_segment_text(
+        "arey bhai kya hua, mar gaya yaar!",
+        glossary_terms=[],
+        start=17.0,
+        end=19.0,
+    )
+    assert not drop3
+    assert "hey bro" in txt3.lower()
+    assert "what happened" in txt3.lower()
+    assert "i'm dead" in txt3.lower()
+    assert "man" in txt3.lower()
+
+    # 4. Whisper silence hallucinations & non-Latin garbage dropped cleanly
+    _, drop_hal, _ = verify_segment_text("Thank you very much.", glossary_terms=[], start=1.0, end=1.6)
+    assert drop_hal is True
+    _, drop_cjk, _ = verify_segment_text("줘 礼 ौौु", glossary_terms=[], start=2.0, end=2.5)
+    assert drop_cjk is True
+
+    # 5. Full verifier report: OCR game context + [laughs] injection + strict SFX eligibility
+    edm = _make_edm(tmp_path)
+    tx = TranscriptManifest(
+        media_id="sub_test_001",
+        created_at="2026-01-01T00:00:00Z",
+        source_path=str(tmp_path / "Tricephalos_base version.mp4"),
+        model_size="medium",
+        requested_device="cuda",
+        resolved_device="cuda",
+        compute_type="int8_float16",
+        task="translate",
+        cache_dir=str(tmp_path),
+        merged_segments=[
+            TranscriptSegment(
+                segment_id="S1",
+                track_index=2,
+                speaker_label="HOST",
+                start=11.0,
+                end=13.0,
+                text="I am recording in 1080p settings right now.",
+            ),
+            TranscriptSegment(
+                segment_id="S2",
+                track_index=2,
+                speaker_label="HOST",
+                start=14.0,
+                end=16.0,
+                text="What the fuck? Why did a shield fall on me!",
+            ),
+            TranscriptSegment(
+                segment_id="S3",
+                track_index=2,
+                speaker_label="HOST",
+                start=41.0,
+                end=43.0,
+                text="I forgot how the game works, I died!",
+            ),
+        ],
+    )
+    audio = AudioIntelligenceManifest(
+        media_id="sub_test_001",
+        created_at="2026-01-01T00:00:00Z",
+        source_path=tx.source_path,
+        duration_seconds=60.0,
+        cache_dir=str(tmp_path),
+        merged_events=[
+            # Genuine loud laugh in speech gap (16.5..18.0s) -> MUST inject [laughs]
+            AcousticEvent(
+                event_id="A1",
+                track_index=2,
+                speaker_label="HOST",
+                event_type="laughter",
+                start_seconds=16.5,
+                end_seconds=18.0,
+                peak_seconds=17.2,
+                intensity=0.84,
+                confidence=0.86,
+                peak_rms_dbfs=-18.0,
+                reason="Genuine laugh burst",
+            )
+        ],
+    )
+    visual = VisualIntelligenceManifest(
+        media_id="sub_test_001",
+        created_at="2026-01-01T00:00:00Z",
+        source_path=tx.source_path,
+        working_video_path=tx.source_path,
+        duration_seconds=60.0,
+        sample_fps=1.0,
+        cache_dir=str(tmp_path),
+        ocr_detections=[
+            OcrDetection(frame_index=5, time_seconds=5.0, roi_name="center", text="Tricephalos", confidence=0.95),
+            OcrDetection(frame_index=6, time_seconds=6.0, roi_name="center", text="Commence expedition", confidence=0.92),
+        ],
+    )
+
+    report = verify_transcript_context(tx, audio=audio, visual=visual)
+    assert "Nightreign" in report.game_or_topic
+    assert report.laughs_injected == 1
+    by_id = {s.segment_id: s for s in report.segments}
+    # Routine recording callout MUST NOT trigger SFX
+    assert by_id["S1"].intent == "normal_callout"
+    assert by_id["S1"].sfx_eligible is False
+    # WTF shock & funny fail MUST be SFX-eligible
+    assert by_id["S2"].intent == "shock_wtf" and by_id["S2"].sfx_eligible is True
+    assert by_id["S3"].intent == "funny_fail" and by_id["S3"].sfx_eligible is True
+
+    # Remap with verified report -> [laughs] renders as its own clean cue!
+    words, _, _ = remap_transcript_to_edm(tx, edm, audio_manifest=audio, verified_report=report)
+    cues = build_subtitle_cues(words, edm, get_subtitle_style("gaming_punchy"))
+    assert any("[laughs]" in c.text for c in cues)
+
+
+@pytest.mark.unit
+def test_gaming_context_engine_3pass_reconciliation_sentence_sync_and_expressions(tmp_path: Path) -> None:
+    # 1. Gaming Context Engine pack detection + specialized Nightreign repairs
+    profile = build_gaming_context(
+        source_path="Tricephalos_base version.mp4",
+        sample_texts=["Commence expedition", "Recluse", "Glintstone Shard"],
+    )
+    assert profile.pack_id == "nightreign_souls"
+    fixed, notes = apply_gaming_term_repairs(
+        "can i get a single star, blackknife and magma worm near reduce kill, need flash",
+        profile,
+    )
+    assert "a single staff" in fixed.lower()
+    assert "Black Knife" in fixed
+    assert "Magma Wyrm" in fixed
+    assert "Recluse kill" in fixed
+    assert "flask" in fixed.lower()
+    assert len(notes) >= 4
+
+    # 2. 3-Pass Reconciliation: picks fluent English translation over untranslated Hinglish, drops 1-pass hallucination
+    p1 = TranscriptPassResult(
+        pass_index=1,
+        pass_name="auto_translate",
+        segments=[
+            TranscriptSegment(
+                track_index=2, speaker_label="HOST", start=11.0, end=13.5,
+                text="kya kar raha bhai mar gaya",
+                words=[TranscriptWord(word="kya", start=11.0, end=11.4, probability=0.65)],
+            ),
+            # Low-confidence single-pass hallucination not present in Pass 2 or Pass 3
+            TranscriptSegment(
+                track_index=2, speaker_label="HOST", start=18.0, end=18.8,
+                text="uhh",
+                words=[TranscriptWord(word="uhh", start=18.0, end=18.8, probability=0.25)],
+                no_speech_prob=0.70,
+            ),
+        ],
+    )
+    p2 = TranscriptPassResult(
+        pass_index=2,
+        pass_name="hindi_translate",
+        segments=[
+            TranscriptSegment(
+                track_index=2, speaker_label="HOST", start=11.0, end=13.5,
+                text="Bro what are you doing, I'm dead!",
+                words=[
+                    TranscriptWord(word="Bro", start=11.0, end=11.3, probability=0.92),
+                    TranscriptWord(word="what", start=11.4, end=11.6, probability=0.91),
+                    TranscriptWord(word="are", start=11.7, end=11.9, probability=0.90),
+                    TranscriptWord(word="you", start=12.0, end=12.2, probability=0.93),
+                    TranscriptWord(word="doing,", start=12.3, end=12.6, probability=0.90),
+                    TranscriptWord(word="I'm", start=12.7, end=13.0, probability=0.91),
+                    TranscriptWord(word="dead!", start=13.1, end=13.5, probability=0.94),
+                ],
+            )
+        ],
+    )
+    p3 = TranscriptPassResult(
+        pass_index=3,
+        pass_name="en_gaming_verbatim",
+        segments=[
+            TranscriptSegment(
+                track_index=2, speaker_label="HOST", start=11.0, end=13.5,
+                text="kya kar raha hai bro",
+                words=[TranscriptWord(word="kya", start=11.0, end=11.4, probability=0.55)],
+            )
+        ],
+    )
+    reconciled, _, win_counts = reconcile_multipass_segments([p1, p2, p3], profile)
+    assert len(reconciled) == 1  # single-pass hallucination dropped!
+    assert "what are you doing" in reconciled[0].text.lower()
+    assert win_counts.get("hindi_translate") == 1
+
+    # 2b. Overlapping duplicate segments across passes MUST deduplicate cleanly (zero word interleaving!)
+    p_dup1 = TranscriptPassResult(
+        pass_index=1,
+        pass_name="auto_translate",
+        segments=[
+            TranscriptSegment(
+                track_index=2, speaker_label="HOST", start=752.7, end=759.8,
+                text="Holy attack power, lightning attack power, holy attack power.",
+            )
+        ],
+    )
+    p_dup2 = TranscriptPassResult(
+        pass_index=2,
+        pass_name="hindi_translate",
+        segments=[
+            TranscriptSegment(
+                track_index=2, speaker_label="HOST", start=754.2, end=759.5,
+                text="Holy attack power lightning attack power what the fuck",
+            )
+        ],
+    )
+    rec_dup, _, _ = reconcile_multipass_segments([p_dup1, p_dup2], profile)
+    assert len(rec_dup) == 1  # ZERO overlapping duplicates!
+
+    # 2c. Hallucination loop (cr=7.73) in Pass 1 MUST be purged so Pass 3's real dialogue is rescued 100%!
+    p_loop = TranscriptPassResult(
+        pass_index=1,
+        pass_name="auto_translate",
+        segments=[
+            TranscriptSegment(
+                track_index=2, speaker_label="HOST", start=840.0, end=875.0,
+                text="Please, please, please, please, please, please, please",
+                compression_ratio=7.73,
+            )
+        ],
+    )
+    p_real = TranscriptPassResult(
+        pass_index=3,
+        pass_name="en_gaming_verbatim",
+        segments=[
+            TranscriptSegment(track_index=2, speaker_label="HOST", start=843.4, end=844.4, text="My staff is gone"),
+            TranscriptSegment(track_index=2, speaker_label="HOST", start=856.2, end=857.1, text="How did his HP increase?"),
+            TranscriptSegment(track_index=2, speaker_label="HOST", start=860.9, end=861.8, text="He is dead"),
+        ],
+    )
+    rec_rescued, _, _ = reconcile_multipass_segments([p_loop, p_real], profile)
+    assert len(rec_rescued) == 3
+    assert "staff is gone" in rec_rescued[0].text.lower()
+    assert "hp increase" in rec_rescued[1].text.lower()
+    assert "he is dead" in rec_rescued[2].text.lower()
+
+    # 3. Exact word timestamp preservation via SequenceMatcher + leading-silence clamp
+    raw_w = [
+        TranscriptWord(word="Oh", start=10.0, end=14.0, probability=0.90),  # 4s silence stretch!
+        TranscriptWord(word="blackknife", start=14.05, end=14.55, probability=0.88),
+        TranscriptWord(word="is", start=14.60, end=14.80, probability=0.95),
+        TranscriptWord(word="here.", start=14.85, end=15.20, probability=0.96),
+    ]
+    aligned = align_words_to_repaired_text(raw_w, "Oh Black Knife is here.", 10.0, 15.2)
+    assert aligned[0].start >= 13.4  # leading 4s silence stretch snapped tightly to speech!
+    assert aligned[-2].word == "is" and aligned[-2].start == 14.60  # untouched exact timestamp!
+    assert aligned[-1].word == "here." and aligned[-1].end == 15.20
+
+    # 4. Strict Sentence Differentiation: two consecutive segments NEVER merge into "again. I'm"
+    edm = _make_edm(tmp_path)
+    tx_two = TranscriptManifest(
+        media_id="sub_test_001",
+        created_at="2026-01-01T00:00:00Z",
+        source_path=str(tmp_path / "Tricephalos_base version.mp4"),
+        model_size="medium",
+        requested_device="cuda",
+        resolved_device="cuda",
+        compute_type="int8_float16",
+        task="translate",
+        cache_dir=str(tmp_path),
+        tracks=[
+            TrackTranscript(
+                audio_track_index=2,
+                track_role="mic",
+                speaker_label="HOST",
+                source_wav_path=str(tmp_path / "mic.wav"),
+                duration_seconds=60.0,
+                vad=VadSummary(
+                    audio_track_index=2,
+                    total_duration_seconds=60.0,
+                    speech_seconds=6.0,
+                    silence_seconds=54.0,
+                    speech_ratio=0.1,
+                    speech_intervals=[
+                        SpeechInterval(start_seconds=11.0, end_seconds=13.0),
+                        # Unintelligible loud speech interval at 16.0..17.8 -> should inject [inaudible]!
+                        SpeechInterval(start_seconds=16.0, end_seconds=17.8),
+                    ],
+                ),
+            )
+        ],
+        merged_segments=[
+            TranscriptSegment(
+                segment_id="S1", track_index=2, speaker_label="HOST",
+                start=11.0, end=12.0, text="God I am her again.",
+                words=[
+                    TranscriptWord(word="God", start=11.0, end=11.2, probability=0.95),
+                    TranscriptWord(word="I", start=11.2, end=11.4, probability=0.95),
+                    TranscriptWord(word="am", start=11.4, end=11.6, probability=0.95),
+                    TranscriptWord(word="her", start=11.6, end=11.8, probability=0.95),
+                    TranscriptWord(word="again.", start=11.8, end=12.0, probability=0.95),
+                ],
+            ),
+            TranscriptSegment(
+                segment_id="S2", track_index=2, speaker_label="HOST",
+                start=12.05, end=13.0, text="I'm not skipping this.",
+                words=[
+                    TranscriptWord(word="I'm", start=12.05, end=12.25, probability=0.95),
+                    TranscriptWord(word="not", start=12.3, end=12.5, probability=0.95),
+                    TranscriptWord(word="skipping", start=12.5, end=12.8, probability=0.95),
+                    TranscriptWord(word="this.", start=12.8, end=13.0, probability=0.95),
+                ],
+            ),
+        ],
+    )
+    audio_expr = AudioIntelligenceManifest(
+        media_id="sub_test_001",
+        created_at="2026-01-01T00:00:00Z",
+        source_path=tx_two.source_path,
+        duration_seconds=60.0,
+        cache_dir=str(tmp_path),
+        tracks=[
+            TrackAudioIntelligence(
+                audio_track_index=2,
+                track_role="mic",
+                speaker_label="HOST",
+                analysis_mode="voice",
+                source_wav_path=str(tmp_path / "mic.wav"),
+                duration_seconds=60.0,
+                timeline_step_seconds=0.5,
+                timeline=[
+                    AudioTimelinePoint(time_seconds=16.0, rms_dbfs=-26.0, is_speech=True),
+                    AudioTimelinePoint(time_seconds=16.5, rms_dbfs=-24.0, is_speech=True),
+                    AudioTimelinePoint(time_seconds=17.0, rms_dbfs=-25.0, is_speech=True),
+                ],
+            )
+        ],
+    )
+    rep = verify_transcript_context(tx_two, audio=audio_expr)
+    assert rep.expressions_injected.get("inaudible", 0) >= 1
+
+    words2, _, _ = remap_transcript_to_edm(tx_two, edm, verified_report=rep)
+    cues2 = build_subtitle_cues(words2, edm, get_subtitle_style("gaming_punchy"))
+    # Sentences MUST be strictly separated AND [inaudible] cue present & italic-styled in ASS!
+    assert any("again." in c.text and "I'm" not in c.text for c in cues2)
+    assert any(c.text.startswith("I'm not skipping") for c in cues2)
+    assert any(c.text == "[inaudible]" for c in cues2)
+    ass_path = export_ass(cues2, get_subtitle_style("gaming_punchy"), 1920, 1080, tmp_path / "expr.ass")
+    assert "\\i1" in ass_path.read_text(encoding="utf-8")
+

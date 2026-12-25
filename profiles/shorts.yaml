@@ -23,3 +23,15 @@ weights:
 visual_plugins:
   - "generic_gameplay"
   - "fps_hud"
+
+creative_taste:
+  allow_sfx: true
+  allow_memes: true
+  max_sfx_per_minute: 4.0
+  max_memes_per_minute: 2.0
+  sfx_cooldown_seconds: 6.0
+  same_asset_cooldown_seconds: 60.0
+  min_match_score: 0.36
+  max_sfx_duration_seconds: 3.5
+  never_place_during: ["cutscene", "tutorial_step"]
+  youtube_safe_only: true

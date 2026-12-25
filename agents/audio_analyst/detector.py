@@ -236,8 +236,13 @@ def analyze_track_points(
                 )
             elif (
                 updated.laughter_mod_score >= cfg.laughter_mod_threshold
-                and updated.rms_dbfs >= -34.0
-                and energy_z >= 0.4
+                and updated.rms_dbfs >= -30.0
+                and energy_z >= 0.7
+                and (
+                    energy_z >= 1.1
+                    or (semi_delta is not None and semi_delta >= 1.5)
+                    or updated.laughter_mod_score >= cfg.laughter_mod_threshold + 0.15
+                )
             ):
                 conf = _clamp01(0.55 + 0.45 * updated.laughter_mod_score)
                 raw_hits.append(

@@ -124,11 +124,17 @@ def export_ass(
     events: list[str] = []
     for cue in cues:
         raw_lines = cue.lines if cue.lines else [cue.text]
-        styled_lines = [
-            _highlight_ass_line(ln, cue.highlighted_words, hl_bgr, style.uppercase_emphasis)
-            for ln in raw_lines
-        ]
-        ass_text = "\\N".join(styled_lines)
+        stripped_text = cue.text.strip()
+        # Style YouTube non-speech expressions ([laughs], [inaudible], [sighs], [gasps], [screams])
+        # in clean italic silver-blue so viewers instantly distinguish them from spoken dialogue
+        if stripped_text.startswith("[") and stripped_text.endswith("]") and len(stripped_text) <= 20:
+            ass_text = f"{{\\i1\\b0\\c&HE5D6C8&}}{stripped_text}{{\\r}}"
+        else:
+            styled_lines = [
+                _highlight_ass_line(ln, cue.highlighted_words, hl_bgr, style.uppercase_emphasis)
+                for ln in raw_lines
+            ]
+            ass_text = "\\N".join(styled_lines)
         events.append(
             f"Dialogue: 0,{_fmt_ass_time(cue.start_seconds)},{_fmt_ass_time(cue.end_seconds)},"
             f"Default,{cue.speaker_label},0,0,0,,{ass_text}"

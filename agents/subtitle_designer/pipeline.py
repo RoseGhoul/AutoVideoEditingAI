@@ -1,4 +1,4 @@
-"""End-to-end Phase 8 Intelligent Subtitle Engine pipeline with caching and Resolve attachment."""
+"""End-to-end Phase 8 Intelligent Subtitle Engine pipeline with Subtitle Verifier context and Resolve attachment."""
 
 from __future__ import annotations
 
@@ -20,15 +20,19 @@ from agents.subtitle_designer.remapper import (
     verify_subtitle_sync,
 )
 from agents.subtitle_designer.styles import default_style_for_profile, get_subtitle_style
+from agents.subtitle_verifier.pipeline import verify_transcript_pipeline
 from agents.transcript_analyst.pipeline import transcribe_media
+from agents.visual_analyst.pipeline import analyze_visual_intelligence
 from core.config import AppConfig
 from core.edit_planner import edm_cache_path, run_rough_cut_pipeline
 from integrations.davinci.bridge import ResolveBridgeClient
 from schemas.phase3 import AudioIntelligenceManifest
+from schemas.phase4 import VisualIntelligenceManifest
 from schemas.phase7 import EditDecisionManifest
 from schemas.phase8 import (
     ResolveSubtitleImportResult,
     SubtitleManifest,
+    VerifiedTranscriptReport,
 )
 
 logger = logging.getLogger("ave.subtitles.pipeline")
@@ -40,12 +44,38 @@ def subtitle_cache_path(media_cache_dir: Path, profile_name: str, style_name: st
     return media_cache_dir / f"subtitles_{safe_p}_{safe_s}.json"
 
 
+def _extract_ocr_prompt_terms(visual: VisualIntelligenceManifest | None, limit: int = 12) -> list[str]:
+    if visual is None or not visual.ocr_detections:
+        return []
+    seen: set[str] = set()
+    terms: list[str] = []
+    for det in visual.ocr_detections:
+        if det.confidence < 0.65:
+            continue
+        cleaned = re.sub(r"[^A-Za-z0-9\s'-]+", " ", det.text).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        if 3 <= len(cleaned) <= 28 and cleaned.lower() not in seen:
+            seen.add(cleaned.lower())
+            terms.append(cleaned)
+            if len(terms) >= limit:
+                break
+    return terms
+
+
 def generate_subtitles(
     source_path: Path,
     config: AppConfig,
     project_root: Path,
     profile_name: str = "gameplay",
     style_name: str | None = None,
+    whisper_model: str | None = None,
+    task: str | None = None,
+    language: str | None = None,
+    force_transcribe: bool = False,
+    verify_context: bool = True,
+    verifier_provider: str | None = None,
+    verifier_model: str | None = None,
+    verified_report_override: VerifiedTranscriptReport | None = None,
     edm_override: EditDecisionManifest | None = None,
     target_duration_seconds: float | None = None,
     apply_to_resolve: bool = False,
@@ -55,13 +85,13 @@ def generate_subtitles(
     track_role_overrides: dict[int, str] | None = None,
     force: bool = False,
 ) -> SubtitleManifest:
-    """Remap word-level transcript onto edited timeline, export SRT/ASS/Fusion template, and optionally import into Resolve."""
+    """Remap verified English word-level transcript onto edited timeline, export SRT/ASS/Fusion template, and optionally import into Resolve."""
     t0 = time.perf_counter()
     eff_style_name = style_name or default_style_for_profile(profile_name)
     style = get_subtitle_style(eff_style_name)
     warnings: list[str] = []
 
-    # 1. Obtain Phase 7 EDM (either passed directly, loaded from cache if compatible, or generated dry-run)
+    # 1. Obtain Phase 7 EDM (either passed directly or generated dry-run)
     edm = edm_override
     if edm is None:
         edm, _ = run_rough_cut_pipeline(
@@ -75,16 +105,35 @@ def generate_subtitles(
             track_role_overrides=track_role_overrides,
         )
 
-    # 2. Obtain Phase 2 word-level transcript (cache hit if already transcribed)
+    # 2. Load cached Phase 4 visual OCR (if available) to seed Whisper gaming prompt + Verifier glossary
+    visual: VisualIntelligenceManifest | None = None
+    try:
+        visual = analyze_visual_intelligence(
+            source_path=source_path,
+            config=config,
+            project_root=project_root,
+            ocr_enabled=ocr_enabled,
+            force=False,
+        )
+    except Exception as exc:
+        warnings.append(f"Visual OCR context unavailable ({exc}); continuing without OCR glossary.")
+
+    ocr_terms = _extract_ocr_prompt_terms(visual)
+
+    # 3. Obtain Phase 2 word-level English-translated transcript
     transcript = transcribe_media(
         source_path=source_path,
         config=config,
         project_root=project_root,
+        model_size=whisper_model,
+        task=task,
+        language=language,
+        extra_prompt_terms=ocr_terms,
         track_role_overrides=track_role_overrides,
-        force=False,
+        force=force_transcribe,
     )
 
-    # 3. Optional Phase 3 audio intelligence for excitement/scream keyword emphasis
+    # 4. Optional Phase 3 audio intelligence for excitement/scream emphasis & genuine [laughs] detection
     audio_manifest: AudioIntelligenceManifest | None = None
     try:
         audio_manifest = analyze_audio_intelligence(
@@ -97,14 +146,34 @@ def generate_subtitles(
     except Exception as exc:
         warnings.append(f"Audio emphasis unavailable ({exc}); using lexical emphasis heuristics only.")
 
+    # 5. Run Subtitle Verifier Agent to repair gaming terms, translate residual slang, and inject [laughs]
+    verified_report: VerifiedTranscriptReport | None = verified_report_override
+    if verify_context and verified_report is None:
+        verified_report = verify_transcript_pipeline(
+            source_path=source_path,
+            config=config,
+            project_root=project_root,
+            transcript_override=transcript,
+            audio_override=audio_manifest,
+            visual_override=visual,
+            provider_override=verifier_provider,
+            model_override=verifier_model,
+            ocr_enabled=ocr_enabled,
+            track_role_overrides=track_role_overrides,
+            force=force or force_transcribe,
+        )
+        warnings.extend(verified_report.warnings)
+
     media_cache_dir = Path(edm.cache_dir) if edm.cache_dir else Path(transcript.cache_dir)
     cache_file = subtitle_cache_path(media_cache_dir, edm.profile_name, style.name)
 
-    if not force and not apply_to_resolve and cache_file.is_file():
+    if not force and not force_transcribe and not apply_to_resolve and cache_file.is_file():
         try:
             cached = SubtitleManifest.model_validate_json(cache_file.read_text(encoding="utf-8"))
             if (
                 cached.media_id == edm.media_id
+                and cached.language_mode == "english"
+                and cached.verified_context_used == (verified_report is not None)
                 and abs(cached.edited_duration_seconds - edm.total_output_seconds) <= 0.1
                 and cached.srt_path
                 and Path(cached.srt_path).is_file()
@@ -119,11 +188,12 @@ def generate_subtitles(
         except Exception:
             pass
 
-    # 4. Remap words post-cut -> segment naturally -> verify sync
+    # 6. Remap verified words + [laughs] cues post-cut -> segment naturally -> verify sync
     remapped_words, total_src_words, dropped_words = remap_transcript_to_edm(
         transcript=transcript,
         edm=edm,
         audio_manifest=audio_manifest,
+        verified_report=verified_report,
     )
     cues = build_subtitle_cues(remapped_words=remapped_words, edm=edm, style=style)
     sync_val = verify_subtitle_sync(cues=cues, edm=edm, style=style)
@@ -134,7 +204,7 @@ def generate_subtitles(
             "generated empty SRT/ASS files cleanly."
         )
 
-    # 5. Export SRT, styled ASS, and reusable Fusion Text+ template
+    # 7. Export SRT, styled ASS, and reusable Fusion Text+ template
     exports_dir = config.workspace.exports_dir(project_root)
     exports_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -148,7 +218,7 @@ def generate_subtitles(
         project_root / "assets" / "fusion_templates" / f"ave_subtitle_{style.name}.setting",
     )
 
-    # 6. Optional live DaVinci Resolve Studio import onto the edited rough-cut timeline
+    # 8. Optional live DaVinci Resolve Studio import onto the edited rough-cut timeline
     resolve_result: ResolveSubtitleImportResult | None = None
     if apply_to_resolve:
         client = ResolveBridgeClient(config, project_root)
@@ -161,12 +231,16 @@ def generate_subtitles(
         warnings.extend(resolve_result.warnings)
 
     hl_count = sum(len(c.highlighted_words) for c in cues)
+    laughs_in_cues = sum(1 for c in cues if "[laughs]" in c.text.lower())
     manifest = SubtitleManifest(
         created_at=datetime.now(timezone.utc).isoformat(),
         media_id=edm.media_id,
         source_path=edm.source_path,
         profile_name=edm.profile_name,
         style_name=style.name,
+        language_mode="english",
+        verified_context_used=verified_report is not None,
+        laughs_injected=laughs_in_cues,
         source_duration_seconds=edm.source_duration_seconds,
         edited_duration_seconds=edm.total_output_seconds,
         total_source_words=total_src_words,
@@ -187,11 +261,11 @@ def generate_subtitles(
 
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     cache_file.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
-    # Also ensure EDM cache stays available
     _ = edm_cache_path(media_cache_dir, edm.profile_name)
     logger.info(
-        "Phase 8 subtitles complete: cues=%d retained_words=%d/%d sync_valid=%s srt=%s",
+        "Phase 8 subtitles complete: cues=%d laughs=%d retained_words=%d/%d sync_valid=%s srt=%s",
         len(cues),
+        laughs_in_cues,
         len(remapped_words),
         total_src_words,
         sync_val.is_valid,

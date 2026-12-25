@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from agents.subtitle_verifier.verifier import align_words_to_repaired_text, verify_segment_text
 from schemas.phase2 import TranscriptManifest, TranscriptSegment
 from schemas.phase3 import AudioIntelligenceManifest
 from schemas.phase7 import EditDecisionClip, EditDecisionManifest
@@ -12,6 +13,7 @@ from schemas.phase8 import (
     SubtitleCue,
     SubtitleStylePreset,
     SubtitleSyncValidation,
+    VerifiedTranscriptReport,
 )
 
 _HIGH_IMPACT_WORDS: set[str] = {
@@ -102,71 +104,154 @@ def _word_emphasis(
     return False, ""
 
 
+def _words_from_verified_text(
+    seg: TranscriptSegment,
+    verified_text: str,
+    was_modified: bool,
+) -> list[tuple[str, float, float, float]]:
+    """Align verified English text onto exact Whisper word timestamps via SequenceMatcher.
+
+    Preserves millisecond-exact timestamps for all unchanged words and clamps anomalous Whisper
+    leading-silence stretches so subtitles stay tightly locked to the spoken dialogue.
+    """
+    _ = was_modified
+    aligned = align_words_to_repaired_text(
+        raw_words=seg.words,
+        repaired_text=verified_text,
+        seg_start=seg.start,
+        seg_end=seg.end,
+    )
+    return [(w.word, w.start, w.end, w.probability) for w in aligned]
+
+
 def remap_transcript_to_edm(
     transcript: TranscriptManifest,
     edm: EditDecisionManifest,
     audio_manifest: AudioIntelligenceManifest | None = None,
+    verified_report: VerifiedTranscriptReport | None = None,
 ) -> tuple[list[RemappedWord], int, int]:
     """Remap Phase 2 word timestamps onto the edited Phase 7 output timeline.
 
     Words inside cut-out regions are dropped; words touching a cut boundary are strictly clamped
     inside their owning `EditDecisionClip` so captions never bleed across edits.
-
-    Returns `(remapped_words, total_source_words, dropped_cut_words)`.
+    Preserves `segment_id` on every word so separate dialogues/sentences are never merged together.
     """
     remapped: list[RemappedWord] = []
     total_words = 0
     dropped = 0
     clips = sorted(edm.clips, key=lambda c: c.order_index)
+    verified_by_id = (
+        {s.segment_id: s for s in verified_report.segments}
+        if verified_report is not None
+        else {}
+    )
+
+    def _map_token(
+        tok: str,
+        w_start: float,
+        w_end: float,
+        prob: float,
+        segment_id: str,
+        track_index: int,
+        speaker_label: str,
+        is_non_speech: bool = False,
+    ) -> None:
+        nonlocal total_words, dropped
+        if not tok:
+            return
+        total_words += 1
+        mid = 0.5 * (w_start + w_end)
+        matched_clip: EditDecisionClip | None = None
+        for clip in clips:
+            if clip.source_start_seconds <= mid <= clip.source_end_seconds:
+                matched_clip = clip
+                break
+        if matched_clip is None:
+            dropped += 1
+            return
+
+        clamped_src_s = max(matched_clip.source_start_seconds, w_start)
+        clamped_src_e = min(matched_clip.source_end_seconds, max(clamped_src_s + 0.02, w_end))
+        out_s = round(
+            matched_clip.output_start_seconds + (clamped_src_s - matched_clip.source_start_seconds),
+            3,
+        )
+        out_e = round(
+            matched_clip.output_start_seconds + (clamped_src_e - matched_clip.source_start_seconds),
+            3,
+        )
+        if out_e <= out_s:
+            out_e = round(min(matched_clip.output_end_seconds, out_s + 0.04), 3)
+        if out_e <= out_s:
+            dropped += 1
+            return
+
+        if is_non_speech:
+            emph, emph_reason = False, "non_speech_cue"
+        else:
+            emph, emph_reason = _word_emphasis(tok, clamped_src_s, clamped_src_e, audio_manifest)
+
+        remapped.append(
+            RemappedWord(
+                word=tok,
+                source_start=round(clamped_src_s, 3),
+                source_end=round(clamped_src_e, 3),
+                output_start=out_s,
+                output_end=out_e,
+                clip_id=matched_clip.clip_id,
+                segment_id=segment_id,
+                track_index=track_index,
+                speaker_label=speaker_label or "HOST",
+                probability=round(prob, 4),
+                emphasized=emph,
+                emphasis_reason=emph_reason,
+            )
+        )
 
     for seg in sorted(transcript.merged_segments, key=lambda s: (s.start, s.end)):
-        raw_words = _extract_segment_words(seg)
-        for tok, w_start, w_end, prob in raw_words:
-            total_words += 1
-            mid = 0.5 * (w_start + w_end)
-            matched_clip: EditDecisionClip | None = None
-            for clip in clips:
-                if clip.source_start_seconds <= mid <= clip.source_end_seconds:
-                    matched_clip = clip
-                    break
-            if matched_clip is None:
-                dropped += 1
+        vseg = verified_by_id.get(seg.segment_id)
+        if vseg is not None:
+            if vseg.was_dropped or not vseg.verified_text.strip():
                 continue
-
-            # Map strictly inside matched_clip's output timeline bounds
-            clamped_src_s = max(matched_clip.source_start_seconds, w_start)
-            clamped_src_e = min(matched_clip.source_end_seconds, max(clamped_src_s + 0.02, w_end))
-            out_s = round(
-                matched_clip.output_start_seconds + (clamped_src_s - matched_clip.source_start_seconds),
-                3,
+            word_tuples = _words_from_verified_text(seg, vseg.verified_text, vseg.was_modified)
+        else:
+            cleaned_txt, should_drop, _ = verify_segment_text(
+                seg.text, glossary_terms=[], start=seg.start, end=seg.end
             )
-            out_e = round(
-                matched_clip.output_start_seconds + (clamped_src_e - matched_clip.source_start_seconds),
-                3,
-            )
-            if out_e <= out_s:
-                out_e = round(min(matched_clip.output_end_seconds, out_s + 0.04), 3)
-            if out_e <= out_s:
-                dropped += 1
+            if should_drop or not cleaned_txt:
                 continue
-
-            emph, emph_reason = _word_emphasis(tok, clamped_src_s, clamped_src_e, audio_manifest)
-            remapped.append(
-                RemappedWord(
-                    word=tok,
-                    source_start=round(clamped_src_s, 3),
-                    source_end=round(clamped_src_e, 3),
-                    output_start=out_s,
-                    output_end=out_e,
-                    clip_id=matched_clip.clip_id,
-                    speaker_label=seg.speaker_label or "HOST",
-                    probability=round(prob, 4),
-                    emphasized=emph,
-                    emphasis_reason=emph_reason,
-                )
+            word_tuples = _words_from_verified_text(
+                seg, cleaned_txt, was_modified=(cleaned_txt.lower() != seg.text.strip().lower())
             )
 
-    remapped.sort(key=lambda w: (w.output_start, w.output_end))
+        for tok, w_start, w_end, prob in word_tuples:
+            _map_token(
+                tok=tok,
+                w_start=w_start,
+                w_end=w_end,
+                prob=prob,
+                segment_id=seg.segment_id or f"SEG_{seg.start:.2f}",
+                track_index=seg.track_index,
+                speaker_label=seg.speaker_label or "HOST",
+                is_non_speech=False,
+            )
+
+    # Inject verified YouTube-style expressions ([laughs], [inaudible], [sighs], [gasps], [screams])
+    if verified_report is not None and verified_report.non_speech_cues:
+        for idx, cue in enumerate(verified_report.non_speech_cues, start=1):
+            _map_token(
+                tok=cue.text,
+                w_start=cue.source_start,
+                w_end=cue.source_end,
+                prob=cue.confidence,
+                segment_id=f"EXPR_{idx:04d}",
+                track_index=cue.track_index,
+                speaker_label=cue.speaker_label or "HOST",
+                is_non_speech=True,
+            )
+
+    # Group by (clip_id, track_index) in chronological order
+    remapped.sort(key=lambda w: (w.clip_id, w.track_index, w.output_start, w.output_end))
     return remapped, total_words, dropped
 
 
@@ -247,25 +332,47 @@ def build_subtitle_cues(
 
         prev = current[-1]
         same_clip = w.clip_id == prev.clip_id
+        same_track = w.track_index == prev.track_index
         same_speaker = w.speaker_label == prev.speaker_label
+        # Strict sentence differentiation: NEVER merge two separate transcript segments into one cue!
+        same_segment = (not w.segment_id or not prev.segment_id or w.segment_id == prev.segment_id)
         gap = w.output_start - prev.output_end
         projected_dur = w.output_end - current[0].output_start
         projected_chars = sum(len(x.word) + 1 for x in current) + len(w.word)
         prev_ended_sentence = bool(_SENTENCE_END_RE.search(prev.word))
+        is_non_speech_boundary = (
+            w.emphasis_reason == "non_speech_cue" or prev.emphasis_reason == "non_speech_cue"
+        )
+        # Split at natural dialogue pause or new exclamation clause (never glue two thoughts together!)
+        pause_limit = min(0.35, style.pause_split_seconds)
+        clause_break = (
+            len(current) >= 4
+            and (
+                prev.word.endswith((",", ";", "—"))
+                or (w.word and w.word[0].isupper() and w.word.rstrip(",.!?").lower() in {"oh", "wait", "bro", "hey", "please"})
+            )
+        )
 
         must_split = (
             not same_clip
+            or not same_track
             or not same_speaker
-            or gap >= style.pause_split_seconds
+            or not same_segment
+            or is_non_speech_boundary
+            or prev_ended_sentence
+            or gap >= pause_limit
+            or clause_break
             or len(current) >= style.max_words_per_cue
             or projected_dur > style.max_cue_duration_seconds
             or projected_chars > max_total_chars
-            or (prev_ended_sentence and len(current) >= 2)
         )
         if must_split:
             _flush()
         current.append(w)
     _flush()
+
+    # Restore chronological playback order across tracks before finalizing non-overlapping cues
+    groups.sort(key=lambda g: (g[0].output_start, g[0].track_index))
 
     cues: list[SubtitleCue] = []
     prev_ended_sentence = True
@@ -275,9 +382,13 @@ def build_subtitle_cues(
         speaker = grp[0].speaker_label or "HOST"
 
         start_s = max(clip.output_start_seconds, grp[0].output_start)
-        raw_end_s = min(clip.output_end_seconds, max(start_s + 0.1, grp[-1].output_end))
-        # Extend brief cues up to min_cue_duration_seconds without crossing clip end or next cue start
-        desired_end = min(clip.output_end_seconds, max(raw_end_s, start_s + style.min_cue_duration_seconds))
+        raw_end_s = min(clip.output_end_seconds, max(start_s + 0.12, grp[-1].output_end))
+        # Keep caption end tightly locked to spoken dialogue (at most +0.35s tail for readability)
+        max_tail_end = min(
+            clip.output_end_seconds,
+            max(raw_end_s, min(start_s + style.min_cue_duration_seconds, raw_end_s + 0.35)),
+        )
+        desired_end = max_tail_end
         if idx < len(groups) and groups[idx][0].clip_id == clip.clip_id:
             next_start = groups[idx][0].output_start
             desired_end = min(desired_end, max(raw_end_s, next_start - 0.02))

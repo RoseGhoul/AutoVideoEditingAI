@@ -840,6 +840,192 @@ def _handle_attach_subtitles(req: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _handle_attach_creative_assets(req: dict[str, Any]) -> dict[str, Any]:
+    """Import selected Phase 9 SFX & meme assets onto dedicated editable Resolve tracks."""
+    placements = list(req.get("placements") or [])
+    expected_project_name = req.get("expected_project_name")
+    expected_timeline_name = req.get("expected_timeline_name")
+
+    result: dict[str, Any] = {
+        "attempted": True,
+        "connected": False,
+        "project_name": None,
+        "timeline_name": None,
+        "sfx_track_index": None,
+        "sfx_track_name": None,
+        "meme_track_index": None,
+        "assets_imported": 0,
+        "sfx_requested": sum(1 for p in placements if p.get("target_track_type") == "audio"),
+        "sfx_placed": 0,
+        "memes_requested": sum(1 for p in placements if p.get("target_track_type") == "video"),
+        "memes_placed": 0,
+        "warnings": [],
+        "error": None,
+    }
+
+    if not placements:
+        result["warnings"].append("No active SFX or meme placements requested; nothing added to Resolve.")
+        return result
+
+    resolve, err = _connect_resolve()
+    if err or resolve is None:
+        result["error"] = err
+        return result
+    result["connected"] = True
+
+    pm = resolve.GetProjectManager()
+    project = None
+    if pm is not None:
+        if expected_project_name:
+            curr = pm.GetCurrentProject()
+            if curr and curr.GetName() == expected_project_name:
+                project = curr
+            else:
+                project = pm.LoadProject(str(expected_project_name))
+        else:
+            project = pm.GetCurrentProject()
+
+    if project is None:
+        result["error"] = f"Target DaVinci Resolve project not found/loaded ({expected_project_name or 'current'})."
+        return result
+
+    proj_name = str(project.GetName() or "")
+    result["project_name"] = proj_name
+    if not expected_project_name and not proj_name.startswith("AVE_"):
+        result["error"] = (
+            f"Safety guard: active project '{proj_name}' is not an isolated AVE_* project. "
+            "Pass --project-name explicitly or run rough-cut first."
+        )
+        return result
+
+    timeline = None
+    if expected_timeline_name:
+        tl_count = int(project.GetTimelineCount() or 0)
+        for idx in range(1, tl_count + 1):
+            tl = project.GetTimelineByIndex(idx)
+            if tl and tl.GetName() == expected_timeline_name:
+                timeline = tl
+                project.SetCurrentTimeline(tl)
+                break
+    if timeline is None:
+        timeline = project.GetCurrentTimeline()
+
+    if timeline is None:
+        result["error"] = "No active timeline available in target DaVinci Resolve project."
+        return result
+    result["timeline_name"] = str(timeline.GetName() or "")
+
+    media_pool = project.GetMediaPool()
+    if media_pool is None:
+        result["error"] = "project.GetMediaPool() returned None."
+        return result
+
+    root_folder = media_pool.GetRootFolder()
+    sfx_folder = None
+    if root_folder is not None:
+        for sub in (root_folder.GetSubFolderList() or []):
+            if sub.GetName() == "AVE_SFX_Memes":
+                sfx_folder = sub
+                break
+        if sfx_folder is None:
+            sfx_folder = media_pool.AddSubFolder(root_folder, "AVE_SFX_Memes")
+        if sfx_folder is not None:
+            media_pool.SetCurrentFolder(sfx_folder)
+
+    # Import unique existing asset files into AVE_SFX_Memes subfolder
+    unique_paths: list[str] = []
+    seen_norm: set[str] = set()
+    for p in placements:
+        fpath = str(p.get("asset_file_path") or "")
+        if fpath and os.path.isfile(fpath) and fpath.lower() not in seen_norm:
+            seen_norm.add(fpath.lower())
+            unique_paths.append(fpath)
+
+    imported_by_path: dict[str, Any] = {}
+    for fpath in unique_paths:
+        items = media_pool.ImportMedia([fpath]) or []
+        if items:
+            imported_by_path[fpath.lower()] = items[0]
+        else:
+            result["warnings"].append(f"MediaPool.ImportMedia failed for '{fpath}'.")
+    result["assets_imported"] = len(imported_by_path)
+
+    tl_start = int(timeline.GetStartFrame() or 0)
+
+    # Dedicated editable audio track for SFX
+    sfx_placements = [p for p in placements if p.get("target_track_type") == "audio"]
+    if sfx_placements:
+        existing_audio = int(timeline.GetTrackCount("audio") or 0)
+        timeline.AddTrack("audio", "stereo")
+        sfx_track_idx = int(timeline.GetTrackCount("audio") or (existing_audio + 1))
+        sfx_track_name = f"A{sfx_track_idx}_AI_SFX"
+        timeline.SetTrackName("audio", sfx_track_idx, sfx_track_name)
+        result["sfx_track_index"] = sfx_track_idx
+        result["sfx_track_name"] = sfx_track_name
+
+        before_items = len(timeline.GetItemListInTrack("audio", sfx_track_idx) or [])
+        for p in sfx_placements:
+            fpath = str(p.get("asset_file_path") or "").lower()
+            mp_item = imported_by_path.get(fpath)
+            if mp_item is None:
+                continue
+            rec_frame = tl_start + int(p.get("output_frame_offset") or 0)
+            try:
+                media_pool.AppendToTimeline(
+                    [
+                        {
+                            "mediaPoolItem": mp_item,
+                            "mediaType": 2,
+                            "trackIndex": sfx_track_idx,
+                            "recordFrame": rec_frame,
+                        }
+                    ]
+                )
+            except Exception as exc:
+                result["warnings"].append(f"AppendToTimeline SFX failed for {p.get('asset_title')}: {exc}")
+
+        after_items = len(timeline.GetItemListInTrack("audio", sfx_track_idx) or [])
+        result["sfx_placed"] = max(0, after_items - before_items)
+
+    # Dedicated editable video track for visual memes (if any)
+    meme_placements = [p for p in placements if p.get("target_track_type") == "video"]
+    if meme_placements:
+        existing_video = int(timeline.GetTrackCount("video") or 1)
+        timeline.AddTrack("video")
+        meme_track_idx = int(timeline.GetTrackCount("video") or (existing_video + 1))
+        timeline.SetTrackName("video", meme_track_idx, f"V{meme_track_idx}_AI_Memes")
+        result["meme_track_index"] = meme_track_idx
+
+        before_v = len(timeline.GetItemListInTrack("video", meme_track_idx) or [])
+        for p in meme_placements:
+            fpath = str(p.get("asset_file_path") or "").lower()
+            mp_item = imported_by_path.get(fpath)
+            if mp_item is None:
+                continue
+            rec_frame = tl_start + int(p.get("output_frame_offset") or 0)
+            try:
+                media_pool.AppendToTimeline(
+                    [
+                        {
+                            "mediaPoolItem": mp_item,
+                            "mediaType": 1,
+                            "trackIndex": meme_track_idx,
+                            "recordFrame": rec_frame,
+                        }
+                    ]
+                )
+            except Exception as exc:
+                result["warnings"].append(f"AppendToTimeline meme failed for {p.get('asset_title')}: {exc}")
+
+        after_v = len(timeline.GetItemListInTrack("video", meme_track_idx) or [])
+        result["memes_placed"] = max(0, after_v - before_v)
+
+    if root_folder is not None:
+        media_pool.SetCurrentFolder(root_folder)
+    pm.SaveProject()
+    return result
+
+
 def main() -> int:
     try:
         raw_input = sys.stdin.read()
@@ -855,6 +1041,8 @@ def main() -> int:
             result = _handle_rough_cut(request)
         elif action == "attach_subtitles":
             result = _handle_attach_subtitles(request)
+        elif action == "attach_creative_assets":
+            result = _handle_attach_creative_assets(request)
         else:
             result = {"success": False, "error": f"Unknown bridge action: {action!r}"}
         _emit(result)
