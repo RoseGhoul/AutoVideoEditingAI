@@ -20,6 +20,8 @@ from schemas.phase9 import (
     CreativePlacementManifest,
     EmotionalTone,
 )
+from schemas.phase12 import PersonalEditingProfile
+from learning.profile_manager import filter_and_score_sfx_with_preferences
 
 _TRANSCRIPT_TRIGGERS: list[tuple[re.Pattern[str], EmotionalTone, str, float]] = [
     (
@@ -336,6 +338,7 @@ def plan_creative_placements(
     profile: EditingProfile,
     youtube_safe_only: bool | None = None,
     elapsed_seconds: float = 0.0,
+    personal_profile: PersonalEditingProfile | None = None,
 ) -> CreativePlacementManifest:
     """Select contextually relevant memes/SFX while enforcing cooldowns, family diversity, and restraint."""
     taste = profile.creative_taste
@@ -457,6 +460,24 @@ def plan_creative_placements(
             h for h in raw_hits if _asset_family_key(h.asset.title) not in recently_used_families
         ]
         hits = diverse_hits or raw_hits
+
+        if personal_profile is not None and hits:
+            personalized_hits = []
+            for h in hits:
+                allowed, adj_score, pref_note = filter_and_score_sfx_with_preferences(
+                    asset_id=h.asset.asset_id,
+                    emotional_tone=h.asset.emotional_tone,
+                    base_score=h.total_score,
+                    personal=personal_profile,
+                )
+                if not allowed:
+                    continue
+                new_reason = f"{h.match_reason}; {pref_note}" if pref_note else h.match_reason
+                personalized_hits.append(
+                    h.model_copy(update={"total_score": adj_score, "match_reason": new_reason})
+                )
+            personalized_hits.sort(key=lambda x: -x.total_score)
+            hits = personalized_hits
 
         if not hits or hits[0].total_score < taste.min_match_score:
             best_score = hits[0].total_score if hits else 0.0

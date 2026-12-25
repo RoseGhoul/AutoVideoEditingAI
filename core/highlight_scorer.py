@@ -564,9 +564,20 @@ def run_multimodal_fusion(
     ocr_enabled: bool | None = None,
     track_role_overrides: dict[int, str] | None = None,
     force: bool = False,
+    personal_profile_id: str | None = None,
 ) -> MultimodalFusionManifest:
     """Orchestrate Phases 1–4 (cached) and execute Phase 5 Multimodal Fusion under `profile_name`."""
     profile = load_editing_profile(profile_name, project_root)
+    personal = None
+    if personal_profile_id:
+        from learning.profile_manager import (
+            apply_personal_profile_to_editing_profile,
+            load_personal_profile,
+        )
+
+        personal = load_personal_profile(project_root, personal_profile_id, create_if_missing=False)
+        if personal is not None:
+            profile = apply_personal_profile_to_editing_profile(profile, personal)
 
     manifest_p1: MediaAssetManifest = ingest_media(
         source_path=source_path,
@@ -585,7 +596,7 @@ def run_multimodal_fusion(
     if include_visual:
         expected_modalities.append("visual")
 
-    if not force:
+    if not force and personal is None:
         cached = load_cached_fusion(
             media_cache_dir=media_cache_dir,
             expected_media_id=manifest_p1.media_id,
@@ -643,11 +654,18 @@ def run_multimodal_fusion(
         audio_manifest=audio_manifest,
         visual_manifest=vis_manifest,
     )
-    save_fusion_manifest(manifest)
+    if personal is not None:
+        from learning.preference_model import rerank_candidates_with_preferences
+
+        reranked = rerank_candidates_with_preferences(manifest.candidates, personal)
+        manifest = manifest.model_copy(update={"candidates": reranked})
+    else:
+        save_fusion_manifest(manifest)
     logger.info(
-        "Phase 5 fusion cached: %s (%d candidates, %d trim zones)",
+        "Phase 5 fusion complete: %s (%d candidates, %d trim zones, personalized=%s)",
         fusion_cache_path(media_cache_dir, profile.name),
         len(manifest.candidates),
         len(manifest.trim_candidates),
+        personal.profile_id if personal is not None else "none",
     )
     return manifest

@@ -1,4 +1,4 @@
-"""CLI entry point for Auto Video Editing AI (Phases 0–11)."""
+"""CLI entry point for Auto Video Editing AI (Phases 0–12)."""
 
 from __future__ import annotations
 
@@ -29,6 +29,13 @@ from core.resource_manager import ctranslate2_cuda_available, query_nvidia_gpu
 from integrations.davinci.bridge import ResolveBridgeClient, ResolveBridgeError
 from integrations.ffmpeg.probe import FfmpegError, get_binary_version
 from integrations.llm.providers import probe_ollama
+from learning.pipeline import (
+    get_feedback_store,
+    ingest_edm_diff_feedback,
+    record_explicit_feedback,
+    train_and_evaluate_personal_profile,
+)
+from learning.profile_manager import list_personal_profiles
 from preprocessing.audio_classifier import VALID_AUDIO_ROLES
 from preprocessing.pipeline import ingest_media
 from schemas.phase0 import ClipRange
@@ -1434,10 +1441,180 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_feedback(args: argparse.Namespace) -> int:
+    root = get_project_root()
+    config = load_config(project_root=root)
+    logger = setup_logging(config, root)
+
+    if args.diff_edm:
+        ai_path = Path(args.diff_edm[0])
+        ed_path = Path(args.diff_edm[1])
+        if not ai_path.is_absolute():
+            ai_path = (root / ai_path).resolve()
+        if not ed_path.is_absolute():
+            ed_path = (root / ed_path).resolve()
+        if not ai_path.is_file() or not ed_path.is_file():
+            logger.error("EDM file(s) not found: %s | %s", ai_path, ed_path)
+            return 2
+
+        diff, prof = ingest_edm_diff_feedback(
+            project_root=root,
+            ai_edm_path=ai_path,
+            edited_edm_path=ed_path,
+            user_profile_id=args.user_profile,
+            auto_retrain=not args.no_retrain,
+            min_model_samples=args.min_samples,
+        )
+        if args.json:
+            print(diff.model_dump_json(indent=2))
+            return 0
+        print("=== Phase 12 Implicit Feedback Extracted from Timeline Diff ===")
+        print(f"User Profile    : {diff.user_profile_id} | Content: {diff.content_profile} | Media: {diff.media_id}")
+        print(
+            f"Clip Changes    : ai={diff.ai_clip_count} -> edited={diff.edited_clip_count} | "
+            f"approved={diff.approved_untouched_count}, rejected={diff.rejected_deleted_count}, "
+            f"extended={diff.extended_clip_count}, shortened={diff.shortened_clip_count} "
+            f"(mean_delta={diff.mean_duration_delta_seconds:+.2f}s)"
+        )
+        if prof is not None:
+            print(
+                f"Profile Updated : total_events={prof.total_feedback_events} | "
+                f"pacing_mult={prof.pacing_duration_multiplier:.2f}x | "
+                f"model_active={bool(prof.preference_model and prof.preference_model.activated)}"
+            )
+        return 0
+
+    if not args.target_type or not args.target_id or not args.action:
+        logger.error("Provide either --diff-edm <ai.json> <edited.json> OR --target-type, --target-id, and --action.")
+        return 2
+
+    metadata = {"emotional_tone": args.tone} if args.tone else {}
+    rec, prof = record_explicit_feedback(
+        project_root=root,
+        user_profile_id=args.user_profile,
+        content_profile=args.content_profile,
+        target_type=args.target_type,
+        target_id=args.target_id,
+        action=args.action,
+        media_id=args.media_id or "",
+        numeric_value=args.value,
+        text_value=args.text,
+        metadata=metadata,
+        note=args.note or "",
+        auto_retrain=not args.no_retrain,
+        min_model_samples=args.min_samples,
+    )
+    if args.json:
+        print(rec.model_dump_json(indent=2))
+        return 0
+
+    print("=== Phase 12 Feedback Recorded ===")
+    print(
+        f"Event           : [{rec.feedback_id}] profile={rec.user_profile_id} ({rec.content_profile}) | "
+        f"{rec.target_type}:{rec.target_id} -> {rec.action}"
+    )
+    if prof is not None:
+        print(
+            f"Profile State   : total_events={prof.total_feedback_events} | "
+            f"pacing={prof.pacing_duration_multiplier:.2f}x | "
+            f"sfx_freq={prof.sfx_frequency_multiplier:.2f}x | "
+            f"blocked_sfx={len(prof.blocked_sfx_ids)} | "
+            f"model_active={bool(prof.preference_model and prof.preference_model.activated)}"
+        )
+    return 0
+
+
+def cmd_personalize(args: argparse.Namespace) -> int:
+    root = get_project_root()
+    config = load_config(project_root=root)
+    logger = setup_logging(config, root)
+
+    if args.list_profiles:
+        profs = list_personal_profiles(root)
+        print("=== Personal Editing Profiles ===")
+        print(f"Profiles ({len(profs)}): {', '.join(profs) if profs else '(none yet)'}")
+        return 0
+
+    if args.reset:
+        store = get_feedback_store(root)
+        deleted = store.delete_profile_feedback(args.user_profile)
+        print(f"Cleared {deleted} feedback event(s) for user profile '{args.user_profile}'.")
+
+    preview_path: Path | None = None
+    if args.preview_video:
+        preview_path = Path(args.preview_video)
+        if not preview_path.is_absolute():
+            preview_path = (root / preview_path).resolve()
+        if not preview_path.is_file():
+            logger.error("Preview video not found: %s", preview_path)
+            return 2
+
+    try:
+        overrides = parse_track_roles_arg(args.track_roles)
+    except ValueError as exc:
+        logger.error("Invalid --track-roles argument: %s", exc)
+        return 2
+
+    report = train_and_evaluate_personal_profile(
+        project_root=root,
+        user_profile_id=args.user_profile,
+        min_model_samples=args.min_samples,
+        preview_video=preview_path,
+        preview_content_profile=args.content_profile,
+        config=config,
+        track_role_overrides=overrides or None,
+    )
+
+    if args.json:
+        print(report.model_dump_json(indent=2))
+        return 0
+
+    p = report.profile
+    m = p.preference_model
+    print("=== Phase 12 Personalized Editing Intelligence (Milestone V0.8) ===")
+    print(f"Personal Profile: {p.profile_id} ({p.display_name}) | feedback_events={p.total_feedback_events}")
+    print(
+        f"Pacing Learned  : duration_mult={p.pacing_duration_multiplier:.2f}x | "
+        f"bridge_mult={p.bridge_gap_multiplier:.2f}x | prefer_immersion={p.prefer_immersion}"
+    )
+    print(
+        f"SFX Taste       : freq_mult={p.sfx_frequency_multiplier:.2f}x | "
+        f"cooldown_delta={p.sfx_cooldown_delta_seconds:+.1f}s | "
+        f"favorites={len(p.preferred_sfx_ids)} | blocked={len(p.blocked_sfx_ids)}"
+    )
+    if p.preferred_subtitle_styles or p.preferred_creative_presets or p.effect_intensity_overrides:
+        print(
+            f"Style Defaults  : subtitles={p.preferred_subtitle_styles} | "
+            f"presets={p.preferred_creative_presets} | intensity={p.effect_intensity_overrides}"
+        )
+    if m is not None:
+        print(
+            f"Preference Model: backend={m.model_backend} | samples={m.total_samples} "
+            f"(train={m.train_samples}, val={m.val_samples}) | "
+            f"val_auc={m.val_roc_auc:.3f} vs baseline={m.baseline_roc_auc:.3f} "
+            f"(gain={m.auc_gain_vs_baseline:+.3f}) | activated={m.activated}"
+        )
+        print(f"Gate Reason     : {m.activation_reason}")
+    if report.top_positive_features or report.top_negative_features:
+        print(f"Liked Signals   : {', '.join(report.top_positive_features) or 'none'}")
+        print(f"Disliked Signals: {', '.join(report.top_negative_features) or 'none'}")
+    if report.reranked_preview:
+        print("Personalized Highlight Preview (top 6):")
+        for item in report.reranked_preview[:6]:
+            print(
+                f"  #{item['new_rank']:02d} (was #{item['old_rank']:02d}) [{item['candidate_id']}] "
+                f"{item['start_seconds']:6.1f}s-{item['end_seconds']:6.1f}s | "
+                f"score {item['old_score']:.3f} -> {item['new_score']:.3f} | {item['excerpt']}"
+            )
+    print(f"Profile Saved   : {report.profile_path}")
+    print(f"Feedback DB     : {report.feedback_db_path}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ave",
-        description="Auto Video Editing AI — CLI (Phases 0–11)",
+        description="Auto Video Editing AI — CLI (Phases 0–12)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1787,6 +1964,56 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--force", action="store_true", help="Bypass Phase 11 QA cache")
     p_aud.add_argument("--json", action="store_true", help="Print full QualityAuditManifest as JSON")
     p_aud.set_defaults(func=cmd_audit)
+
+    p_fb = sub.add_parser(
+        "feedback",
+        help="Phase 12: Record explicit editing feedback or extract implicit feedback from AI vs edited EDM diffs",
+    )
+    p_fb.add_argument("--user-profile", default="default", help="Personal user profile ID (default: 'default')")
+    p_fb.add_argument("--content-profile", default="gameplay", help="Content profile context (e.g., gameplay, tutorial)")
+    p_fb.add_argument(
+        "--diff-edm",
+        nargs=2,
+        metavar=("AI_EDM_JSON", "EDITED_EDM_JSON"),
+        default=None,
+        help="Diff an AI-generated EDM against a user-modified EDM to infer approve/reject/trim feedback",
+    )
+    p_fb.add_argument(
+        "--target-type",
+        choices=["highlight", "clip", "sfx", "meme", "vfx", "subtitle_style", "creative_preset", "pacing", "human_review"],
+        default=None,
+        help="Target category for explicit feedback",
+    )
+    p_fb.add_argument("--target-id", default=None, help="Target ID (clip ID, highlight ID, asset ID, or profile key)")
+    p_fb.add_argument(
+        "--action",
+        choices=["approve", "reject", "prefer", "dislike", "trim_extend", "trim_shorten", "override_style"],
+        default=None,
+        help="Feedback action to record",
+    )
+    p_fb.add_argument("--media-id", default=None, help="Optional source media ID")
+    p_fb.add_argument("--value", type=float, default=None, help="Optional numeric value (e.g., intensity or trim seconds)")
+    p_fb.add_argument("--text", default=None, help="Optional text value (e.g., subtitle style, preset name, pacing label)")
+    p_fb.add_argument("--tone", default=None, help="Optional SFX emotional tone (e.g., shock, funny_absurd)")
+    p_fb.add_argument("--note", default="", help="Optional explanation note")
+    p_fb.add_argument("--min-samples", type=int, default=20, help="Minimum labeled clips before activating ML ranker")
+    p_fb.add_argument("--no-retrain", action="store_true", help="Log feedback without immediately rebuilding personal profile")
+    p_fb.add_argument("--json", action="store_true", help="Print recorded feedback or diff summary as JSON")
+    p_fb.set_defaults(func=cmd_feedback)
+
+    p_pers = sub.add_parser(
+        "personalize",
+        help="Phase 12 (V0.8): Train/evaluate personal preference model on held-out examples and preview reranking",
+    )
+    p_pers.add_argument("--user-profile", default="default", help="Personal user profile ID (default: 'default')")
+    p_pers.add_argument("--content-profile", default="gameplay", help="Content profile to preview against (default: gameplay)")
+    p_pers.add_argument("--preview-video", default=None, help="Optional video path to preview personalized highlight reranking")
+    p_pers.add_argument("--track-roles", default=None, help="Optional Phase 1 track role overrides for preview video")
+    p_pers.add_argument("--min-samples", type=int, default=20, help="Minimum labeled clips required to activate preference model")
+    p_pers.add_argument("--list-profiles", action="store_true", help="List saved personal editing profiles")
+    p_pers.add_argument("--reset", action="store_true", help="Clear stored feedback for --user-profile before rebuilding")
+    p_pers.add_argument("--json", action="store_true", help="Print full PersonalizationReport as JSON")
+    p_pers.set_defaults(func=cmd_personalize)
 
     return parser
 

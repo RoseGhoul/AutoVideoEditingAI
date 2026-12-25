@@ -29,7 +29,7 @@ dev = [
 ave = "main:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["agents", "core", "integrations", "preprocessing", "schemas"]
+packages = ["agents", "core", "integrations", "learning", "preprocessing", "schemas"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
