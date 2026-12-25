@@ -100,8 +100,8 @@ def create_app(
             creative_presets=sorted(CREATIVE_PRESETS.keys()),
             personal_profiles=personal_profs,
             llm_providers=["offline", "ollama", "gemini", "openai", "anthropic"],
-            ollama_available=bool(getattr(ollama_status, "reachable", False)),
-            ollama_models=list(getattr(ollama_status, "models", [])),
+            ollama_available=bool(ollama_status.running),
+            ollama_models=list(ollama_status.models),
             gpu_name=gpu.name if gpu else None,
             default_browse_dirs=existing_dirs,
         )

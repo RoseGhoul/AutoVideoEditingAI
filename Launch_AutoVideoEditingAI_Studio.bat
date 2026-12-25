@@ -3,12 +3,23 @@ setlocal
 title Auto Video Editing AI Studio (V1.0)
 cd /d "%~dp0"
 
-set "PATH=%USERPROFILE%\.local\bin;%USERPROFILE%\.cargo\bin;%PATH%"
+set "PATH=%USERPROFILE%\.local\bin;%USERPROFILE%\.cargo\bin;%LOCALAPPDATA%\Programs\Ollama;%PATH%"
 
 echo ============================================================
 echo   Auto Video Editing AI Studio - V1.0 (Local-First)
 echo ============================================================
 echo.
+
+REM Auto-start local Ollama server if installed and not already running
+where ollama >nul 2>nul
+if %errorlevel% equ 0 (
+    tasklist /FI "IMAGENAME eq ollama.exe" 2>nul | find /I "ollama.exe" >nul
+    if errorlevel 1 (
+        echo Starting local Ollama server in background...
+        start "" /B ollama serve >nul 2>nul
+        timeout /t 2 /nobreak >nul
+    )
+)
 
 echo Launching local Studio UI at http://127.0.0.1:8765 ...
 echo Close this window or press Ctrl+C to stop the server.
