@@ -1,4 +1,4 @@
-"""CLI entry point for Auto Video Editing AI (Phases 0–9)."""
+"""CLI entry point for Auto Video Editing AI (Phases 0–11)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from agents.audio_analyst.pipeline import analyze_audio_intelligence
 from agents.comedy_director.pipeline import run_creative_sfx_pipeline, sync_project_asset_library
 from agents.creative_editor.pipeline import run_creative_edit_pipeline
 from agents.creative_editor.presets import CREATIVE_PRESETS
+from agents.quality_auditor.pipeline import run_quality_audit_pipeline
 from agents.story_director.pipeline import direct_story
 from agents.subtitle_designer.pipeline import generate_subtitles
 from agents.subtitle_designer.styles import SUBTITLE_STYLES
@@ -1336,10 +1337,107 @@ def cmd_polish(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit(args: argparse.Namespace) -> int:
+    root = get_project_root()
+    config = load_config(project_root=root)
+    logger = setup_logging(config, root)
+
+    video_path = Path(args.video)
+    if not video_path.is_absolute():
+        video_path = (root / video_path).resolve()
+    if not video_path.is_file():
+        logger.error("Input video not found: %s", video_path)
+        return 2
+
+    try:
+        overrides = parse_track_roles_arg(args.track_roles)
+    except ValueError as exc:
+        logger.error("Invalid --track-roles argument: %s", exc)
+        return 2
+
+    if args.max_iterations < 1 or args.max_iterations > 5:
+        logger.error("--max-iterations must be between 1 and 5, got %s", args.max_iterations)
+        return 2
+
+    try:
+        manifest = run_quality_audit_pipeline(
+            source_path=video_path,
+            config=config,
+            project_root=root,
+            profile_name=args.profile,
+            preset_name=args.preset,
+            target_duration_seconds=args.target_duration,
+            auto_fix=not args.no_auto_fix,
+            max_iterations=args.max_iterations,
+            ocr_enabled=False if args.no_ocr else None,
+            track_role_overrides=overrides or None,
+            force=args.force,
+        )
+    except Exception as exc:
+        logger.error("Phase 11 Quality Assurance & Self-Correction failed: %s", exc)
+        return 1
+
+    if args.json:
+        print(manifest.model_dump_json(indent=2))
+        return 0 if manifest.passed else 1
+
+    print("=== Phase 11 Independent Quality Assurance & Self-Correction ===")
+    print(f"Media ID        : {manifest.media_id} (cache_hit={manifest.cache_hit})")
+    print(
+        f"Profile / Preset: {manifest.profile_name} | preset={manifest.preset_name} | "
+        f"auto_fix={manifest.auto_fix_enabled} (iterations={manifest.iterations_run}/{manifest.max_iterations})"
+    )
+    print(
+        f"QA Verdict      : {'PASS' if manifest.passed else 'REVIEW REQUIRED'} | "
+        f"score={manifest.initial_quality_score:.1f} -> {manifest.final_quality_score:.1f} / 100.0 | "
+        f"elapsed={manifest.elapsed_seconds:.2f}s"
+    )
+    print(
+        f"Findings        : initial={len(manifest.initial_findings)} -> "
+        f"remaining={len(manifest.remaining_findings)} | "
+        f"fixes_applied={len(manifest.corrective_actions)} | "
+        f"human_review={len(manifest.human_review_items)}"
+    )
+    if manifest.iteration_history:
+        print("Iteration Progression:")
+        for it in manifest.iteration_history:
+            print(
+                f"  iter {it.iteration}: score={it.quality_score:5.1f} | "
+                f"crit={it.critical_count} high={it.high_count} med={it.medium_count} low={it.low_count} | "
+                f"applied={it.actions_applied}"
+            )
+    if manifest.corrective_actions:
+        print("Applied Corrective Actions (first 12):")
+        for act in manifest.corrective_actions[:12]:
+            print(
+                f"  [{act.action_id} iter={act.iteration}] {act.action_type:18s} "
+                f"target={act.target_id} ({act.reason})"
+            )
+    if manifest.remaining_findings:
+        print("Remaining Findings (first 12):")
+        for f in manifest.remaining_findings[:12]:
+            print(
+                f"  [{f.finding_id}] {f.severity.upper():8s} ({f.category:19s}) "
+                f"@{f.output_time_seconds:6.2f}s [{f.target_id}] — {f.description}"
+            )
+    if manifest.human_review_items:
+        print("Human Review Queue (first 8):")
+        for r in manifest.human_review_items[:8]:
+            print(
+                f"  [{r.review_id}] @{r.output_time_seconds:6.2f}s (conf={r.confidence:.2f}, {r.category}) "
+                f"— {r.prompt_question} [Rec: {r.recommended_choice}]"
+            )
+    if manifest.corrected_edm_path:
+        print(f"Corrected EDM   : {manifest.corrected_edm_path}")
+    if manifest.audit_report_md_path:
+        print(f"Audit Report MD : {manifest.audit_report_md_path}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ave",
-        description="Auto Video Editing AI — CLI (Phases 0–9)",
+        description="Auto Video Editing AI — CLI (Phases 0–11)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1664,6 +1762,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_pol.add_argument("--force", action="store_true", help="Bypass Phase 10 creative edit cache")
     p_pol.add_argument("--json", action="store_true", help="Print full CreativeEditManifest as JSON")
     p_pol.set_defaults(func=cmd_polish)
+
+    p_aud = sub.add_parser(
+        "audit",
+        help="Phase 11: Independent Quality Assurance audit, bounded self-correction loop, and human review queue",
+    )
+    p_aud.add_argument("--video", required=True, help="Path to raw video recording")
+    p_aud.add_argument(
+        "--profile",
+        default="gameplay",
+        help=f"Editing profile name or YAML path (available: {', '.join(list_available_profiles(get_project_root()))})",
+    )
+    p_aud.add_argument(
+        "--preset",
+        choices=sorted(CREATIVE_PRESETS.keys()),
+        default=None,
+        help="Creative editing preset to audit (auto-selected from profile if omitted)",
+    )
+    p_aud.add_argument("--target-duration", type=float, default=None, help="Optional target rough-cut duration in seconds")
+    p_aud.add_argument("--no-auto-fix", action="store_true", help="Audit only without running bounded self-correction")
+    p_aud.add_argument("--max-iterations", type=int, default=3, help="Max bounded self-correction passes (1..5, default: 3)")
+    p_aud.add_argument("--no-ocr", action="store_true", help="Disable RapidOCR if Phase 4 has not run yet")
+    p_aud.add_argument("--track-roles", default=None, help="Optional Phase 1 track role overrides")
+    p_aud.add_argument("--force", action="store_true", help="Bypass Phase 11 QA cache")
+    p_aud.add_argument("--json", action="store_true", help="Print full QualityAuditManifest as JSON")
+    p_aud.set_defaults(func=cmd_audit)
 
     return parser
 

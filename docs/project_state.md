@@ -1,8 +1,8 @@
 # Project State Tracker
 
 - **Last Updated**: 2026-12-26
-- **Current Stage**: Stage D — Creative Editing **COMPLETE (Milestone V0.5 — Creative AI Video Editor)**; Stage E (Phase 11 QA & Self-Correction) next
-- **Active Phase**: Phase 10 — Creative Editing & Audio Mixing (`implemented_and_verified`)
+- **Current Stage**: Stage E — Autonomy & Personalization (Phase 11 QA & Self-Correction **COMPLETE**; Phase 12 Personalized Editing Intelligence / Milestone **V0.8** next)
+- **Active Phase**: Phase 11 — Quality Assurance & Self-Correction (`implemented_and_verified`)
 - **Completed Phases**:
   - Phase 0 — Project Foundation & DaVinci Resolve Bridge (`5786256` on `origin/main`, **Milestone V0.1**)
   - Phase 1 — Video Ingestion, VFR Detection & Multi-Track Preprocessing (`8c9ecb3` on `origin/main`)
@@ -14,8 +14,9 @@
   - Phase 7 — Automatic Rough-Cut Editing (`2f15fec` on `origin/main`, **Milestone V0.3 Core MVP**)
   - Phase 8 — Intelligent Subtitle Engine + Subtitle Verifier Agent + Gaming Context Engine + Local Ollama `qwen2.5:3b` (`b791c67` on `origin/main`, live Resolve `S1_AI_Subtitles` verified)
   - Phase 9 — Meme & Sound-Effect Intelligence (`b791c67` on `origin/main`, 219-SFX library, live Resolve `A3_AI_SFX` 25/25 verified)
-  - Phase 10 — Creative Editing & Audio Mixing (**Milestone V0.5**: 5 presets + intensity control, punch-in zooms, freeze-frame stills on `V2_AI_Creative_FX`, chapter dip/dissolve transitions, 3 Fusion `.setting` macros, LUFS dialogue-over-game balancing, speech/SFX ducking, Resolve `apply_creative_edits` bridge, `polish` CLI)
-- **Pending Phases**: Phases 11–14
+  - Phase 10 — Creative Editing & Audio Mixing (`473d856` on `origin/main`, **Milestone V0.5**: 5 presets + intensity control, punch-in zooms, freeze-frame stills on `V2_AI_Creative_FX`, chapter dip/dissolve transitions, 3 Fusion `.setting` macros, LUFS dialogue-over-game balancing, speech/SFX ducking, Resolve `apply_creative_edits` bridge, `polish` CLI)
+  - Phase 11 — Quality Assurance & Self-Correction (7-category independent deterministic auditor, bounded `1..5` iteration self-correction loop, mid-sentence clip boundary extension + subtitle re-sync, SFX/VFX overuse & audio gain clamping, human review queue, Markdown QA report, `audit` CLI)
+- **Pending Phases**: Phases 12–14
 - **Remote Repository**: `https://github.com/RoseGhoul/AutoVideoEditingAI` (`main`)
 
 ## Verified Environment Snapshot
@@ -32,7 +33,8 @@
 
 ## Test Snapshot (2026-12-26)
 
-- **Offline Unit Tests (`tests/unit/`)**: **`72 passed`** (`0 failed`, `4.23s`)
+- **Offline Unit Tests (`tests/unit/`)**: **`76 passed`** (`0 failed`, `4.25s`)
 - **Live Integration & Real-VOD Validation**:
   - Phases 0–9: all live-verified in DaVinci Resolve Studio `19.1.2.3` (`AVE_Tricephalos_Edited_10min`: `7/7` clips, `130/130` subtitles, `25/25` SFX on `A3_AI_SFX`)
-  - Phase 10 Real-VOD Integration (`tests/integration/test_phase10_creative_live.py`): **`1 passed`** (`16.03s`, `8` visual FX, `3` chapter transitions, `3` Fusion `.setting` macros, `139` duck windows on `Tricephalos_base version.mp4`).
+  - Phase 10 Real-VOD Integration (`tests/integration/test_phase10_creative_live.py`): **`1 passed`** (`16.03s`, `8` visual FX, `3` chapter transitions, `3` Fusion `.setting` macros, `139` duck windows on `Tricephalos_base version.mp4`)
+  - Phase 11 Real-VOD Integration (`tests/integration/test_phase11_audit_live.py`): **`1 passed`** (`22.58s`, QA score `78.0 → 100.0`, `4` mid-sentence cuts repaired + `261` subtitles re-synchronized, `2` low-confidence decisions queued for human review on `Tricephalos_base version.mp4`).
