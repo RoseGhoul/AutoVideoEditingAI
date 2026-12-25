@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Auto Video Editing AI — Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Left Sidebar: Projects & System Status -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">AVE</div>
+        <div>
+          <div class="brand-title">Auto Video Editing AI</div>
+          <div class="brand-sub">Studio Orchestrator · V0.9</div>
+        </div>
+      </div>
+
+      <div class="status-pills" id="systemPills">
+        <span class="pill pill-muted">Loading hardware...</span>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="section-header">
+          <span>Projects</span>
+          <button id="btnNewProject" class="btn btn-primary btn-xs">+ New</button>
+        </div>
+        <div id="projectList" class="project-list">
+          <div class="empty-hint">No projects yet. Click <strong>+ New</strong> to begin.</div>
+        </div>
+      </div>
+
+      <div class="sidebar-section personalization-card" id="personalizationCard">
+        <div class="section-header">
+          <span>Personalization (V0.8)</span>
+          <button id="btnRefreshPers" class="btn btn-ghost btn-xs">Refresh</button>
+        </div>
+        <div id="personalizationBody" class="pers-body">
+          <div class="empty-hint">Select a project to inspect learned taste.</div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Studio Workspace -->
+    <main class="workspace">
+      <div id="emptyWorkspace" class="empty-workspace">
+        <div class="empty-card">
+          <h1>Auto Video Editing AI Studio</h1>
+          <p>
+            Select a project from the sidebar or create a new project to run the full
+            multimodal analysis, AI Story Director, English subtitles, contextual SFX,
+            creative polish, independent QA self-correction, and DaVinci Resolve export.
+          </p>
+          <button id="btnHeroNew" class="btn btn-primary">Create Your First Project</button>
+        </div>
+      </div>
+
+      <div id="projectWorkspace" class="project-workspace hidden">
+        <!-- Top Project Action Bar -->
+        <header class="topbar">
+          <div class="topbar-info">
+            <h1 id="projTitle">Untitled Project</h1>
+            <div class="topbar-meta">
+              <span id="projStatusBadge" class="badge badge-idle">idle</span>
+              <span id="projVideoPath" class="mono muted"></span>
+            </div>
+          </div>
+          <div class="topbar-actions">
+            <button id="btnRunResume" class="btn btn-primary">Run / Resume</button>
+            <button id="btnRunForce" class="btn btn-secondary">Force Re-Run</button>
+            <button id="btnCancelJob" class="btn btn-danger hidden">Cancel</button>
+            <button id="btnRenderPreview" class="btn btn-secondary">Render MP4 Preview</button>
+            <button id="btnExportResolve" class="btn btn-accent">Export to Resolve</button>
+          </div>
+        </header>
+
+        <!-- Compact KPI Strip -->
+        <section class="kpi-strip" id="kpiStrip">
+          <div class="kpi"><span class="kpi-label">Source</span><strong id="kpiSource">—</strong></div>
+          <div class="kpi"><span class="kpi-label">Edited</span><strong id="kpiEdited">—</strong></div>
+          <div class="kpi"><span class="kpi-label">Clips / Highlights</span><strong id="kpiClips">—</strong></div>
+          <div class="kpi"><span class="kpi-label">Subtitles / SFX</span><strong id="kpiSubSfx">—</strong></div>
+          <div class="kpi"><span class="kpi-label">QA Score</span><strong id="kpiQa">—</strong></div>
+          <div class="kpi"><span class="kpi-label">Human Review</span><strong id="kpiReview">—</strong></div>
+        </section>
+
+        <!-- Tabs -->
+        <nav class="tabs" id="studioTabs">
+          <button class="tab active" data-tab="configure">Configure &amp; Pipeline</button>
+          <button class="tab" data-tab="timeline">Timeline &amp; Clips</button>
+          <button class="tab" data-tab="highlights">Highlights</button>
+          <button class="tab" data-tab="qa">QA &amp; Human Review</button>
+          <button class="tab" data-tab="creative">SFX, FX &amp; Audio</button>
+          <button class="tab" data-tab="preview">Preview &amp; Export</button>
+        </nav>
+
+        <!-- Tab 1: Configure & Pipeline -->
+        <section class="tab-panel active" id="tab-configure">
+          <div class="grid-two">
+            <div class="card">
+              <div class="card-header">
+                <h2>Project Configuration</h2>
+                <button id="btnSaveConfig" class="btn btn-primary btn-sm">Save Config</button>
+              </div>
+
+              <div class="form-grid">
+                <label class="full-span">
+                  <span>Raw Video File</span>
+                  <div class="input-row">
+                    <input type="text" id="cfgVideo" placeholder="C:\...\raw_gameplay.mp4" />
+                    <button type="button" id="btnBrowseVideo" class="btn btn-secondary btn-sm">Browse</button>
+                  </div>
+                </label>
+
+                <label>
+                  <span>Content Profile</span>
+                  <select id="cfgProfile"></select>
+                </label>
+
+                <label>
+                  <span>Creative Preset</span>
+                  <select id="cfgPreset"></select>
+                </label>
+
+                <label>
+                  <span>Subtitle Style</span>
+                  <select id="cfgSubtitleStyle"></select>
+                </label>
+
+                <label>
+                  <span>Target Duration (sec, optional)</span>
+                  <input type="number" id="cfgTargetDur" min="15" step="15" placeholder="e.g. 600" />
+                </label>
+
+                <label>
+                  <span>Effect Intensity (<span id="cfgIntensityVal">auto</span>)</span>
+                  <input type="range" id="cfgIntensity" min="0" max="1.5" step="0.05" value="1.0" />
+                </label>
+
+                <label>
+                  <span>Personal Profile (Phase 12)</span>
+                  <input type="text" id="cfgPersonalProfile" value="default" />
+                </label>
+
+                <label>
+                  <span>Audio Track Roles (optional)</span>
+                  <input type="text" id="cfgTrackRoles" placeholder="1:game_audio,2:mic" />
+                </label>
+
+                <label>
+                  <span>AI Director Provider</span>
+                  <select id="cfgProvider"></select>
+                </label>
+
+                <label class="full-span">
+                  <span>Natural-Language Editing Instructions</span>
+                  <textarea id="cfgInstruction" rows="3" placeholder="e.g. Focus on Nightlord boss fights, clutch dodges, and funny moments; trim long travel sections."></textarea>
+                </label>
+
+                <label class="checkbox-row">
+                  <input type="checkbox" id="cfgOcr" checked />
+                  <span>Enable Visual OCR (Boss / HUD Detection)</span>
+                </label>
+
+                <label class="checkbox-row">
+                  <input type="checkbox" id="cfgAutoFix" checked />
+                  <span>Enable Phase 11 QA Auto-Correction Loop</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>Checkpointed Pipeline Progress</h2>
+                <span id="jobPctLabel" class="mono accent-text">0%</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" id="jobProgressFill" style="width: 0%"></div>
+              </div>
+              <div id="checkpointList" class="checkpoint-list"></div>
+              <div class="log-box-wrap">
+                <div class="log-label">Execution Log</div>
+                <pre id="jobLogs" class="log-box">Ready.</pre>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 2: Timeline & Clips -->
+        <section class="tab-panel" id="tab-timeline">
+          <div class="card">
+            <div class="card-header">
+              <h2>Edited Timeline Strip &amp; Manual Clip Overrides</h2>
+              <span class="muted">Overrides update the EDM non-destructively &amp; train Phase 12 personalization.</span>
+            </div>
+            <div id="timelineStrip" class="timeline-strip"></div>
+            <div id="narrativeBox" class="narrative-box hidden"></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Clip</th>
+                    <th>Role</th>
+                    <th>Source Range</th>
+                    <th>Output Range</th>
+                    <th>Transcript / Reason</th>
+                    <th>Manual Override</th>
+                  </tr>
+                </thead>
+                <tbody id="clipsTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 3: Candidate Highlights -->
+        <section class="tab-panel" id="tab-highlights">
+          <div class="card">
+            <div class="card-header">
+              <h2>Multimodal Candidate Highlights</h2>
+              <span class="muted">Approve or reject highlights to train your personal highlight ranker.</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Rank</th>
+                    <th>Window</th>
+                    <th>Score</th>
+                    <th>Signals (Vocal / Transcript / Visual)</th>
+                    <th>Excerpt</th>
+                    <th>Feedback</th>
+                  </tr>
+                </thead>
+                <tbody id="highlightsTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 4: QA & Human Review -->
+        <section class="tab-panel" id="tab-qa">
+          <div class="grid-two">
+            <div class="card">
+              <div class="card-header">
+                <h2>Independent Quality Audit (Phase 11)</h2>
+                <span id="qaVerdictBadge" class="badge badge-idle">—</span>
+              </div>
+              <div id="qaSummaryBody"></div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <h2>Human Review Queue</h2>
+                <span class="muted">Low-confidence decisions needing your call</span>
+              </div>
+              <div id="humanReviewList" class="review-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 5: SFX, Creative FX & Audio Mix -->
+        <section class="tab-panel" id="tab-creative">
+          <div class="grid-two">
+            <div class="card">
+              <div class="card-header">
+                <h2>Placed SFX &amp; Memes (Phase 9)</h2>
+                <span class="muted">Block any SFX you dislike; favorites get boosted.</span>
+              </div>
+              <div id="sfxList" class="compact-list"></div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <h2>Visual FX &amp; LUFS Audio Mix (Phase 10)</h2>
+              </div>
+              <div id="audioMixSummary" class="audio-mix-box"></div>
+              <div id="vfxList" class="compact-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 6: Preview & Export -->
+        <section class="tab-panel" id="tab-preview">
+          <div class="grid-two">
+            <div class="card">
+              <div class="card-header">
+                <h2>Playable MP4 Preview</h2>
+                <button id="btnRenderPreview2" class="btn btn-primary btn-sm">Render / Refresh Preview</button>
+              </div>
+              <div id="videoPlayerWrap" class="video-wrap">
+                <div class="empty-hint">Click <strong>Render MP4 Preview</strong> to watch the edited cut right here.</div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <h2>DaVinci Resolve Studio Export &amp; Artifacts</h2>
+              </div>
+              <div class="form-grid">
+                <label>
+                  <span>Resolve Project Name (Isolated)</span>
+                  <input type="text" id="expResolveProj" placeholder="AVE_My_Edit" />
+                </label>
+                <label>
+                  <span>Resolve Timeline Name</span>
+                  <input type="text" id="expResolveTl" placeholder="AVE_Studio_Timeline" />
+                </label>
+              </div>
+              <div style="margin-top: 12px;">
+                <button id="btnExportResolve2" class="btn btn-accent">Push Editable Timeline to DaVinci Resolve</button>
+              </div>
+              <div id="artifactPaths" class="artifact-paths"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- New Project Modal -->
+  <div id="newProjectModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>New Editing Project</h2>
+        <button class="btn btn-ghost btn-xs" id="btnCloseNewModal">✕</button>
+      </div>
+      <div class="form-grid">
+        <label class="full-span">
+          <span>Project Name</span>
+          <input type="text" id="newProjName" placeholder="e.g. Nightreign Tricephalos Run" />
+        </label>
+        <label class="full-span">
+          <span>Source Video Path</span>
+          <div class="input-row">
+            <input type="text" id="newProjVideo" placeholder="C:\...\video.mp4" />
+            <button type="button" id="btnBrowseNewVideo" class="btn btn-secondary btn-sm">Browse</button>
+          </div>
+        </label>
+        <label>
+          <span>Content Profile</span>
+          <select id="newProjProfile"></select>
+        </label>
+        <label>
+          <span>Target Duration (sec)</span>
+          <input type="number" id="newProjTargetDur" value="600" min="15" step="15" />
+        </label>
+        <label class="full-span">
+          <span>Track Role Overrides (optional)</span>
+          <input type="text" id="newProjTrackRoles" placeholder="1:game_audio,2:mic" />
+        </label>
+        <label class="full-span">
+          <span>Natural-Language Instructions (optional)</span>
+          <textarea id="newProjInstruction" rows="2" placeholder="Highlight boss fights and funny banter."></textarea>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="btnCancelNewModal">Cancel</button>
+        <button class="btn btn-primary" id="btnCreateProjectSubmit">Create Project</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Local Video File Browser Modal -->
+  <div id="browseModal" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2>Select Local Video File</h2>
+        <button class="btn btn-ghost btn-xs" id="btnCloseBrowse">✕</button>
+      </div>
+      <div class="browse-quick" id="browseQuickDirs"></div>
+      <div class="input-row" style="margin-bottom: 10px;">
+        <input type="text" id="browsePathInput" />
+        <button class="btn btn-secondary btn-sm" id="btnBrowseGo">Open</button>
+        <button class="btn btn-ghost btn-sm" id="btnBrowseUp">↑ Up</button>
+      </div>
+      <div id="browseList" class="browse-list"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

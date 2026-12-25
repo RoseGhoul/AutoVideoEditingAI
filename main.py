@@ -1,4 +1,4 @@
-"""CLI entry point for Auto Video Editing AI (Phases 0–12)."""
+"""CLI entry point for Auto Video Editing AI (Phases 0–13)."""
 
 from __future__ import annotations
 
@@ -1611,10 +1611,36 @@ def cmd_personalize(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    import threading
+    import webbrowser
+
+    import uvicorn
+
+    from backend.app import create_app
+
+    root = get_project_root()
+    config = load_config(project_root=root)
+    setup_logging(config, root)
+
+    url = f"http://{args.host}:{args.port}"
+    print(f"=== Auto Video Editing AI Studio (Phase 13) ===")
+    print(f"Studio UI URL   : {url}")
+    print(f"API Docs (JSON) : {url}/docs")
+    print("Press Ctrl+C to stop the Studio server.")
+
+    if not args.no_browser:
+        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+
+    app = create_app(project_root=root, config=config)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ave",
-        description="Auto Video Editing AI — CLI (Phases 0–12)",
+        description="Auto Video Editing AI — CLI (Phases 0–13)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -2014,6 +2040,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_pers.add_argument("--reset", action="store_true", help="Clear stored feedback for --user-profile before rebuilding")
     p_pers.add_argument("--json", action="store_true", help="Print full PersonalizationReport as JSON")
     p_pers.set_defaults(func=cmd_personalize)
+
+    p_srv = sub.add_parser(
+        "serve",
+        help="Phase 13: Launch the local Auto Video Editing AI Studio web interface & FastAPI backend",
+    )
+    p_srv.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_srv.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    p_srv.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab on startup")
+    p_srv.set_defaults(func=cmd_serve)
 
     return parser
 
