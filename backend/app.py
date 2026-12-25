@@ -54,11 +54,12 @@ def create_app(
         config=cfg,
         store=ProjectStore(root / "workspace" / "cache" / "projects.sqlite3"),
     )
+    orch.recover_stale_jobs()
     frontend_dir = root / "frontend"
 
     app = FastAPI(
         title="Auto Video Editing AI — Studio",
-        version="0.9.0",
+        version="1.0.0",
         description="Local-first multimodal AI video editor with DaVinci Resolve Studio integration.",
     )
     app.state.project_root = root
@@ -77,7 +78,7 @@ def create_app(
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "version": "0.9.0", "project_count": len(orch.store.list_all())}
+        return {"status": "ok", "version": "1.0.0", "project_count": len(orch.store.list_all())}
 
     @app.get("/api/capabilities", response_model=SystemCapabilitiesResponse)
     def capabilities() -> SystemCapabilitiesResponse:

@@ -1,4 +1,4 @@
-"""CLI entry point for Auto Video Editing AI (Phases 0–13)."""
+"""CLI entry point for Auto Video Editing AI (V1.0 — Phases 0–14)."""
 
 from __future__ import annotations
 
@@ -1637,10 +1637,109 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_benchmark(args: argparse.Namespace) -> int:
+    from core.benchmark import run_pipeline_benchmark
+
+    root = get_project_root()
+    config = load_config(project_root=root)
+    logger = setup_logging(config, root)
+
+    video_path = Path(args.video)
+    if not video_path.is_absolute():
+        video_path = (root / video_path).resolve()
+    if not video_path.is_file():
+        logger.error("Input video not found: %s", video_path)
+        return 2
+
+    try:
+        overrides = parse_track_roles_arg(args.track_roles)
+    except ValueError as exc:
+        logger.error("Invalid --track-roles argument: %s", exc)
+        return 2
+
+    report = run_pipeline_benchmark(
+        source_path=video_path,
+        config=config,
+        project_root=root,
+        profile_name=args.profile,
+        preset_name=args.preset,
+        target_duration_seconds=args.target_duration,
+        track_role_overrides=overrides or None,
+        force=args.force,
+    )
+    if args.save_report:
+        out = Path(args.save_report)
+        if not out.is_absolute():
+            out = (root / out).resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+
+    if args.json:
+        print(report.model_dump_json(indent=2))
+        return 0 if report.passed else 1
+
+    print("=== Phase 14 Hardware & Pipeline Benchmark (V1.0) ===")
+    print(f"Video           : {report.source_video_path}")
+    print(f"Status / Total  : {'PASS' if report.passed else 'FAIL'} | elapsed={report.total_elapsed_seconds:.2f}s")
+    print(
+        f"Host RAM / RSS  : total={report.memory_after.total_ram_mb:.0f} MiB | "
+        f"avail={report.memory_after.available_ram_mb:.0f} MiB | "
+        f"proc_rss={report.memory_after.process_rss_mb:.1f} MiB (peak={report.memory_after.process_peak_rss_mb:.1f} MiB)"
+    )
+    print(
+        f"GPU VRAM        : {report.gpu_after.name or 'CPU'} | "
+        f"free={report.gpu_after.free_vram_mb}/{report.gpu_after.total_vram_mb} MiB"
+    )
+    print(
+        f"Workspace Disk  : total={report.storage.total_mb:.1f} MiB "
+        f"(cache={report.storage.cache_mb:.1f} MiB, exports={report.storage.exports_mb:.1f} MiB, "
+        f"media_folders={report.storage.media_cache_folders})"
+    )
+    print("Stage Timings:")
+    for st in report.stages:
+        print(f"  - {st.stage_name:18s} [{st.status:9s}] {st.elapsed_seconds:6.2f}s — {st.message}")
+    if args.save_report:
+        print(f"Saved Report    : {args.save_report}")
+    return 0 if report.passed else 1
+
+
+def cmd_cache_prune(args: argparse.Namespace) -> int:
+    from core.resource_manager import compute_workspace_storage_summary, prune_workspace_cache
+
+    root = get_project_root()
+    config = load_config(project_root=root)
+    setup_logging(config, root)
+
+    before = compute_workspace_storage_summary(root)
+    report = prune_workspace_cache(
+        project_root=root,
+        max_age_days=args.max_age_days,
+        keep_recent_media=args.keep_recent,
+        dry_run=not args.apply,
+    )
+    if args.json:
+        print(report.model_dump_json(indent=2))
+        return 0
+
+    print("=== Phase 14 Workspace Storage & Cache Management ===")
+    print(
+        f"Workspace Disk  : total={before.total_mb:.1f} MiB "
+        f"(cache={before.cache_mb:.1f} MiB, exports={before.exports_mb:.1f} MiB, "
+        f"profiles={before.profiles_mb:.1f} MiB, media_folders={before.media_cache_folders})"
+    )
+    print(
+        f"Prune Mode      : {'APPLY (deleted)' if not report.dry_run else 'DRY-RUN (preview only)'} | "
+        f"scanned={report.scanned_media_folders}, kept={report.kept_media_folders}, "
+        f"pruned={len(report.pruned_media_folders)}, reclaimable={report.reclaimed_mb:.2f} MiB"
+    )
+    print(f"Protected DBs   : {', '.join(report.protected_files)}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ave",
-        description="Auto Video Editing AI — CLI (Phases 0–13)",
+        description="Auto Video Editing AI — CLI (V1.0 — Phases 0–14)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -2049,6 +2148,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
     p_srv.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab on startup")
     p_srv.set_defaults(func=cmd_serve)
+
+    p_bmk = sub.add_parser(
+        "benchmark",
+        help="Phase 14: Benchmark CPU, RAM, RTX 3050 VRAM, storage, and 7-stage pipeline performance",
+    )
+    p_bmk.add_argument("--video", required=True, help="Path to real sample video recording")
+    p_bmk.add_argument("--profile", default="gameplay", help="Editing profile (default: gameplay)")
+    p_bmk.add_argument("--preset", choices=sorted(CREATIVE_PRESETS.keys()), default="balanced", help="Creative preset")
+    p_bmk.add_argument("--target-duration", type=float, default=600.0, help="Target duration in seconds")
+    p_bmk.add_argument("--track-roles", default=None, help="Optional Phase 1 track role overrides")
+    p_bmk.add_argument("--force", action="store_true", help="Bypass caches for cold benchmark run")
+    p_bmk.add_argument("--save-report", default=None, help="Optional path to save JSON benchmark report")
+    p_bmk.add_argument("--json", action="store_true", help="Print HardwareBenchmarkReport as JSON")
+    p_bmk.set_defaults(func=cmd_benchmark)
+
+    p_prn = sub.add_parser(
+        "cache-prune",
+        help="Phase 14: Inspect workspace disk usage and safely prune stale media caches (dry-run by default)",
+    )
+    p_prn.add_argument("--max-age-days", type=float, default=30.0, help="Prune media caches older than N days")
+    p_prn.add_argument("--keep-recent", type=int, default=3, help="Always keep the N most recent media caches")
+    p_prn.add_argument("--apply", action="store_true", help="Actually delete stale cache directories (default is dry-run)")
+    p_prn.add_argument("--json", action="store_true", help="Print CachePruneReport as JSON")
+    p_prn.set_defaults(func=cmd_cache_prune)
 
     return parser
 

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import ctypes
 import gc
+import json
 import logging
 import os
 import shutil
 import subprocess
 import sys
+import time
+import urllib.request
 from pathlib import Path
 from typing import Literal
 
@@ -238,3 +242,226 @@ def select_whisper_compute(
 def release_memory() -> None:
     """Explicitly trigger garbage collection between heavy inference stages."""
     gc.collect()
+
+
+class SystemMemorySnapshot(BaseModel):
+    """Live host RAM and current Python process memory footprint (MiB)."""
+
+    total_ram_mb: float = 0.0
+    available_ram_mb: float = 0.0
+    ram_used_pct: float = 0.0
+    process_rss_mb: float = 0.0
+    process_peak_rss_mb: float = 0.0
+    cpu_count: int = 1
+
+
+class WorkspaceStorageSummary(BaseModel):
+    """Disk usage breakdown across Auto Video Editing AI workspace directories."""
+
+    workspace_root: str
+    cache_mb: float = 0.0
+    exports_mb: float = 0.0
+    profiles_mb: float = 0.0
+    logs_mb: float = 0.0
+    total_mb: float = 0.0
+    media_cache_folders: int = 0
+
+
+class CachePruneReport(BaseModel):
+    """Safe, non-destructive workspace cache cleanup report (never touches raw footage or SQLite DBs)."""
+
+    dry_run: bool = True
+    scanned_media_folders: int = 0
+    kept_media_folders: int = 0
+    pruned_media_folders: list[str] = Field(default_factory=list)
+    reclaimed_mb: float = 0.0
+    protected_files: list[str] = Field(default_factory=list)
+
+
+def query_system_memory() -> SystemMemorySnapshot:
+    """Read host RAM and current process RSS/peak RSS using native OS APIs (zero extra deps)."""
+    cpu_cnt = os.cpu_count() or 1
+    if sys.platform == "win32":
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            class _ProcessMemoryCounters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            mem = _MemoryStatusEx()
+            mem.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem))
+
+            pmc = _ProcessMemoryCounters()
+            pmc.cb = ctypes.sizeof(_ProcessMemoryCounters)
+            get_curr = ctypes.windll.kernel32.GetCurrentProcess
+            get_curr.restype = ctypes.c_void_p
+            get_mem = ctypes.windll.psapi.GetProcessMemoryInfo
+            get_mem.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+            get_mem.restype = ctypes.c_int
+            h_proc = get_curr()
+            get_mem(h_proc, ctypes.byref(pmc), pmc.cb)
+
+            return SystemMemorySnapshot(
+                total_ram_mb=round(mem.ullTotalPhys / (1024 * 1024), 1),
+                available_ram_mb=round(mem.ullAvailPhys / (1024 * 1024), 1),
+                ram_used_pct=float(mem.dwMemoryLoad),
+                process_rss_mb=round(pmc.WorkingSetSize / (1024 * 1024), 1),
+                process_peak_rss_mb=round(pmc.PeakWorkingSetSize / (1024 * 1024), 1),
+                cpu_count=cpu_cnt,
+            )
+        except Exception as exc:
+            logger.debug("Windows memory query fallback: %s", exc)
+    return SystemMemorySnapshot(cpu_count=cpu_cnt)
+
+
+def unload_ollama_model(ollama_base_url: str, model_name: str, timeout_seconds: float = 2.5) -> bool:
+    """Ask local Ollama to immediately evict a loaded model (`keep_alive=0`) to free RTX 3050 VRAM."""
+    if not ollama_base_url or not model_name:
+        return False
+    url = ollama_base_url.rstrip("/") + "/api/generate"
+    payload = json.dumps({"model": model_name, "keep_alive": 0}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def release_gpu_memory(
+    ollama_base_url: str | None = None,
+    ollama_model: str | None = None,
+) -> dict[str, bool]:
+    """Deterministically free host RAM and optional GPU/Ollama VRAM between heavy pipeline stages."""
+    gc.collect()
+    torch_cleared = False
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch_cleared = True
+    except Exception:
+        pass
+    ollama_evicted = False
+    if ollama_base_url and ollama_model:
+        ollama_evicted = unload_ollama_model(ollama_base_url, ollama_model)
+    return {"gc_collected": True, "torch_cuda_cleared": torch_cleared, "ollama_evicted": ollama_evicted}
+
+
+def _dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    total = 0
+    for item in path.rglob("*"):
+        if item.is_file():
+            try:
+                total += item.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def compute_workspace_storage_summary(project_root: Path) -> WorkspaceStorageSummary:
+    """Measure storage usage across workspace/cache, exports, profiles, and logs."""
+    ws = project_root / "workspace"
+    cache_dir = ws / "cache"
+    exports_dir = ws / "exports"
+    profiles_dir = ws / "profiles"
+    logs_dir = ws / "logs"
+
+    cache_b = _dir_size_bytes(cache_dir)
+    exports_b = _dir_size_bytes(exports_dir)
+    profiles_b = _dir_size_bytes(profiles_dir)
+    logs_b = _dir_size_bytes(logs_dir)
+    media_dirs = (
+        [d for d in cache_dir.iterdir() if d.is_dir() and not d.name.startswith(".")]
+        if cache_dir.is_dir()
+        else []
+    )
+    return WorkspaceStorageSummary(
+        workspace_root=str(ws),
+        cache_mb=round(cache_b / (1024 * 1024), 2),
+        exports_mb=round(exports_b / (1024 * 1024), 2),
+        profiles_mb=round(profiles_b / (1024 * 1024), 2),
+        logs_mb=round(logs_b / (1024 * 1024), 2),
+        total_mb=round((cache_b + exports_b + profiles_b + logs_b) / (1024 * 1024), 2),
+        media_cache_folders=len(media_dirs),
+    )
+
+
+def prune_workspace_cache(
+    project_root: Path,
+    *,
+    max_age_days: float = 30.0,
+    keep_recent_media: int = 3,
+    dry_run: bool = True,
+) -> CachePruneReport:
+    """Safely prune stale per-media cache directories while strictly protecting SQLite DBs & profiles."""
+    cache_dir = project_root / "workspace" / "cache"
+    protected = [
+        "asset_library.sqlite3",
+        "personalization.sqlite3",
+        "projects.sqlite3",
+    ]
+    if not cache_dir.is_dir():
+        return CachePruneReport(dry_run=dry_run, protected_files=protected)
+
+    media_dirs = [d for d in cache_dir.iterdir() if d.is_dir() and not d.name.startswith(".")]
+    # Sort newest-modified first so the most recent N media folders are always kept
+    media_dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+
+    now_ts = time.time()
+    cutoff_seconds = max(0.0, float(max_age_days)) * 86400.0
+    keep_n = max(0, int(keep_recent_media))
+
+    pruned: list[str] = []
+    reclaimed_bytes = 0
+    for idx, folder in enumerate(media_dirs):
+        if idx < keep_n:
+            continue
+        age_s = now_ts - folder.stat().st_mtime
+        if age_s < cutoff_seconds:
+            continue
+        sz = _dir_size_bytes(folder)
+        reclaimed_bytes += sz
+        pruned.append(folder.name)
+        if not dry_run:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    return CachePruneReport(
+        dry_run=dry_run,
+        scanned_media_folders=len(media_dirs),
+        kept_media_folders=len(media_dirs) - len(pruned),
+        pruned_media_folders=pruned,
+        reclaimed_mb=round(reclaimed_bytes / (1024 * 1024), 2),
+        protected_files=protected,
+    )

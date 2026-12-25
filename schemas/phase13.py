@@ -151,7 +151,7 @@ class ExportActionRequest(BaseModel):
 class SystemCapabilitiesResponse(BaseModel):
     """Environment capabilities & dropdown options exposed to the Studio frontend."""
 
-    app_version: str = "0.9.0-phase13"
+    app_version: str = "1.0.0"
     project_root: str
     profiles: list[str]
     subtitle_styles: list[str]

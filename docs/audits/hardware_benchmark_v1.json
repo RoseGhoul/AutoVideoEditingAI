@@ -1,0 +1,106 @@
+{
+  "schema_version": "14.0.0",
+  "created_at": "2026-12-25T20:07:20.291938+00:00",
+  "source_video_path": "C:\\Users\\Harsh\\OneDrive\\Videos\\Testing\\Raw\\Tricephalos_base version.mp4",
+  "profile_name": "gameplay",
+  "preset_name": "balanced",
+  "total_elapsed_seconds": 1.333,
+  "gpu_before": {
+    "available": true,
+    "name": "NVIDIA GeForce RTX 3050 6GB Laptop GPU",
+    "total_vram_mb": 6144,
+    "free_vram_mb": 6001,
+    "driver_version": "621.47",
+    "resolve_running": false
+  },
+  "gpu_after": {
+    "available": true,
+    "name": "NVIDIA GeForce RTX 3050 6GB Laptop GPU",
+    "total_vram_mb": 6144,
+    "free_vram_mb": 6001,
+    "driver_version": "621.47",
+    "resolve_running": false
+  },
+  "memory_before": {
+    "total_ram_mb": 16091.9,
+    "available_ram_mb": 3076.7,
+    "ram_used_pct": 80.0,
+    "process_rss_mb": 119.1,
+    "process_peak_rss_mb": 119.1,
+    "cpu_count": 12
+  },
+  "memory_after": {
+    "total_ram_mb": 16091.9,
+    "available_ram_mb": 3048.4,
+    "ram_used_pct": 81.0,
+    "process_rss_mb": 154.9,
+    "process_peak_rss_mb": 209.4,
+    "cpu_count": 12
+  },
+  "storage": {
+    "workspace_root": "C:\\Users\\Harsh\\OneDrive\\Desktop\\Projects\\AI Video Editor\\workspace",
+    "cache_mb": 214.17,
+    "exports_mb": 1.09,
+    "profiles_mb": 0.0,
+    "logs_mb": 0.08,
+    "total_mb": 215.34,
+    "media_cache_folders": 5
+  },
+  "stages": [
+    {
+      "stage_name": "multimodal_fusion",
+      "label": "Phases 1–5: Multimodal Analysis & Highlight Fusion",
+      "status": "completed",
+      "elapsed_seconds": 0.039,
+      "message": "33 highlights, 6 trim zones"
+    },
+    {
+      "stage_name": "story_director",
+      "label": "Phase 6: AI Story Director",
+      "status": "completed",
+      "elapsed_seconds": 0.04,
+      "message": "keep=6, shorten=1, remove=31"
+    },
+    {
+      "stage_name": "rough_cut",
+      "label": "Phase 7: Automatic Rough-Cut EDM",
+      "status": "completed",
+      "elapsed_seconds": 0.083,
+      "message": "7 clips (600.0s), valid=True"
+    },
+    {
+      "stage_name": "subtitles",
+      "label": "Phase 8: Verified English Subtitles",
+      "status": "completed",
+      "elapsed_seconds": 0.378,
+      "message": "258 cues (gaming_punchy, sync=True)"
+    },
+    {
+      "stage_name": "memes_sfx",
+      "label": "Phase 9: Contextual Memes & SFX",
+      "status": "completed",
+      "elapsed_seconds": 0.271,
+      "message": "6 SFX placed (0.6/min)"
+    },
+    {
+      "stage_name": "creative_polish",
+      "label": "Phase 10: Creative FX & Audio Mixing",
+      "status": "completed",
+      "elapsed_seconds": 0.031,
+      "message": "8 VFX, 139 duck windows (balanced)"
+    },
+    {
+      "stage_name": "quality_audit",
+      "label": "Phase 11: Quality Assurance & Self-Correction",
+      "status": "completed",
+      "elapsed_seconds": 0.081,
+      "message": "QA PASS (78->100, fixes=5)"
+    }
+  ],
+  "passed": true,
+  "notes": [
+    "Peak process RSS: 209.4 MiB on 16092 MiB host RAM (12 logical CPUs).",
+    "GPU: NVIDIA GeForce RTX 3050 6GB Laptop GPU (6001/6144 MiB free VRAM).",
+    "Workspace footprint: 215.3 MiB (5 cached media folder(s))."
+  ]
+}

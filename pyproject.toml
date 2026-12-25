@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "auto-video-editing-ai"
-version = "0.0.1"
+version = "1.0.0"
 description = "Modular, local-first multimodal AI video editing engine integrated with DaVinci Resolve Studio."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

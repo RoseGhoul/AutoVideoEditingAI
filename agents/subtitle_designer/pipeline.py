@@ -26,6 +26,7 @@ from agents.visual_analyst.pipeline import analyze_visual_intelligence
 from core.config import AppConfig
 from core.edit_planner import edm_cache_path, run_rough_cut_pipeline
 from integrations.davinci.bridge import ResolveBridgeClient
+from preprocessing.pipeline import ingest_media
 from schemas.phase3 import AudioIntelligenceManifest
 from schemas.phase4 import VisualIntelligenceManifest
 from schemas.phase7 import EditDecisionManifest
@@ -105,13 +106,23 @@ def generate_subtitles(
             track_role_overrides=track_role_overrides,
         )
 
-    # 2. Load cached Phase 4 visual OCR (if available) to seed Whisper gaming prompt + Verifier glossary
+    # 2. Load cached Phase 1 manifest once (preserving track_role_overrides to avoid redundant re-extraction)
+    manifest_p1 = ingest_media(
+        source_path=source_path,
+        config=config,
+        project_root=project_root,
+        track_role_overrides=track_role_overrides,
+        force=False,
+    )
+
+    # 3. Load cached Phase 4 visual OCR (if available) to seed Whisper gaming prompt + Verifier glossary
     visual: VisualIntelligenceManifest | None = None
     try:
         visual = analyze_visual_intelligence(
             source_path=source_path,
             config=config,
             project_root=project_root,
+            media_manifest=manifest_p1,
             ocr_enabled=ocr_enabled,
             force=False,
         )

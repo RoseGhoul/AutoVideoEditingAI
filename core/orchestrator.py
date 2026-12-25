@@ -21,6 +21,7 @@ from agents.subtitle_designer.pipeline import generate_subtitles
 from core.config import AppConfig
 from core.edit_planner import run_rough_cut_pipeline
 from core.highlight_scorer import fusion_cache_path, run_multimodal_fusion
+from core.resource_manager import release_gpu_memory
 from core.timeline_mapper import seconds_to_frame
 from learning.feedback import extract_candidate_features, extract_clip_fallback_features
 from learning.pipeline import record_explicit_feedback
@@ -172,6 +173,40 @@ class PipelineOrchestrator:
         with self._lock:
             t = self._threads.get(project_id)
             return bool(t is not None and t.is_alive())
+
+    def recover_stale_jobs(self) -> list[str]:
+        """Recover any orphaned 'running'/'queued' jobs left behind by an unclean process exit."""
+        recovered: list[str] = []
+        for proj in self.store.list_all():
+            if proj.job.status in ("running", "queued") and not self.is_running(proj.project_id):
+                new_cps = [
+                    cp.model_copy(
+                        update={"status": "cancelled", "message": "Interrupted by unexpected restart; ready to resume."}
+                    )
+                    if cp.status == "running"
+                    else cp
+                    for cp in proj.job.checkpoints
+                ]
+                logs = proj.job.logs[-45:] + [
+                    f"[{_now_iso()[:19]}] Startup crash recovery: marked orphaned job as cancelled (completed checkpoints preserved)."
+                ]
+                self.store.save(
+                    proj.model_copy(
+                        update={
+                            "job": proj.job.model_copy(
+                                update={
+                                    "status": "cancelled",
+                                    "current_stage": None,
+                                    "finished_at": _now_iso(),
+                                    "checkpoints": new_cps,
+                                    "logs": logs,
+                                }
+                            )
+                        }
+                    )
+                )
+                recovered.append(proj.project_id)
+        return recovered
 
     def start_job(
         self,
@@ -372,6 +407,7 @@ class PipelineOrchestrator:
                     results_patch=patch,
                     log_line=f"Completed '{stage_name}' in {elapsed:.2f}s — {msg}",
                 )
+                release_gpu_memory()
 
             self._mark_final(project_id, "completed", error=None, note="All pipeline stages completed successfully.")
         except Exception as exc:
