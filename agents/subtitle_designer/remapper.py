@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from agents.subtitle_verifier.verifier import align_words_to_repaired_text, verify_segment_text
 from schemas.phase2 import TranscriptManifest, TranscriptSegment
@@ -104,6 +105,80 @@ def _word_emphasis(
     return False, ""
 
 
+def _find_matching_raw_segment(
+    vseg: Any,
+    transcript: TranscriptManifest,
+) -> TranscriptSegment | None:
+    """Match a VerifiedSegmentContext back to its exact raw Whisper segment by (track, winning_pass, time overlap).
+
+    Never joins blindly by positional `segment_id`, because 3-pass reconciliation can insert or merge
+    segments relative to Pass 1, which would otherwise cause an off-by-one speaker/timestamp shift!
+    """
+    vs_s = float(vseg.start)
+    vs_e = max(vs_s + 0.05, float(vseg.end))
+    target_track = int(vseg.track_index)
+    win_pass = str(getattr(vseg, "winning_pass", "") or "")
+
+    def _best_overlap(candidates: list[TranscriptSegment]) -> tuple[TranscriptSegment | None, float]:
+        best_seg: TranscriptSegment | None = None
+        best_iou = 0.0
+        for seg in candidates:
+            if seg.track_index != target_track:
+                continue
+            inter = max(0.0, min(vs_e, seg.end) - max(vs_s, seg.start))
+            if inter <= 0.0:
+                continue
+            union = max(0.05, max(vs_e, seg.end) - min(vs_s, seg.start))
+            iou = inter / union
+            if iou > best_iou:
+                best_iou = iou
+                best_seg = seg
+        return best_seg, best_iou
+
+    # 1. Prefer the exact winning pass on the matching audio track
+    for tr in transcript.tracks:
+        if tr.audio_track_index != target_track:
+            continue
+        for ep in tr.extraction_passes:
+            if ep.pass_name == win_pass:
+                seg, iou = _best_overlap(ep.segments)
+                if seg is not None and iou >= 0.45:
+                    return seg
+        # Fallback: any pass on the same track with strong overlap
+        for ep in tr.extraction_passes:
+            seg, iou = _best_overlap(ep.segments)
+            if seg is not None and iou >= 0.55:
+                return seg
+
+    # 2. Final fallback: merged_segments on the exact same track with strong overlap
+    seg, iou = _best_overlap(transcript.merged_segments)
+    if seg is not None and iou >= 0.50:
+        return seg
+    return None
+
+
+def _distribute_words_evenly(
+    text: str,
+    seg_start: float,
+    seg_end: float,
+) -> list[tuple[str, float, float, float]]:
+    """Distribute verified words monotonically across [seg_start, seg_end] weighted by character length."""
+    tokens = [t for t in text.strip().split() if t]
+    if not tokens:
+        return []
+    span = max(0.12, seg_end - seg_start)
+    weights = [max(1, len(re.sub(r"[^\w]+", "", t))) for t in tokens]
+    total_w = float(sum(weights))
+    cursor = seg_start
+    out: list[tuple[str, float, float, float]] = []
+    for tok, w in zip(tokens, weights):
+        dur = span * (w / total_w)
+        nxt = min(seg_end, cursor + max(0.03, dur))
+        out.append((tok, round(cursor, 3), round(max(cursor + 0.02, nxt), 3), 0.90))
+        cursor = nxt
+    return out
+
+
 def _words_from_verified_text(
     seg: TranscriptSegment,
     verified_text: str,
@@ -111,8 +186,8 @@ def _words_from_verified_text(
 ) -> list[tuple[str, float, float, float]]:
     """Align verified English text onto exact Whisper word timestamps via SequenceMatcher.
 
-    Preserves millisecond-exact timestamps for all unchanged words and clamps anomalous Whisper
-    leading-silence stretches so subtitles stay tightly locked to the spoken dialogue.
+    Preserves millisecond-exact timestamps for all unchanged words, clamps anomalous Whisper
+    leading-silence stretches, and guarantees strict monotonic word order.
     """
     _ = was_modified
     aligned = align_words_to_repaired_text(
@@ -121,7 +196,14 @@ def _words_from_verified_text(
         seg_start=seg.start,
         seg_end=seg.end,
     )
-    return [(w.word, w.start, w.end, w.probability) for w in aligned]
+    out: list[tuple[str, float, float, float]] = []
+    prev_s = seg.start
+    for w in aligned:
+        ws = max(prev_s, float(w.start))
+        we = max(ws + 0.02, float(w.end))
+        out.append((w.word, round(ws, 3), round(we, 3), float(w.probability)))
+        prev_s = ws
+    return out
 
 
 def remap_transcript_to_edm(
@@ -134,17 +216,14 @@ def remap_transcript_to_edm(
 
     Words inside cut-out regions are dropped; words touching a cut boundary are strictly clamped
     inside their owning `EditDecisionClip` so captions never bleed across edits.
-    Preserves `segment_id` on every word so separate dialogues/sentences are never merged together.
+    When `verified_report` is provided, iterates directly over the reconciled verified segments
+    and matches raw Whisper word timestamps by `(track_index, winning_pass, time_overlap)` so
+    multi-pass reconciliation can never cause off-by-one speaker or timestamp drift.
     """
     remapped: list[RemappedWord] = []
     total_words = 0
     dropped = 0
     clips = sorted(edm.clips, key=lambda c: c.order_index)
-    verified_by_id = (
-        {s.segment_id: s for s in verified_report.segments}
-        if verified_report is not None
-        else {}
-    )
 
     def _map_token(
         tok: str,
@@ -208,13 +287,28 @@ def remap_transcript_to_edm(
             )
         )
 
-    for seg in sorted(transcript.merged_segments, key=lambda s: (s.start, s.end)):
-        vseg = verified_by_id.get(seg.segment_id)
-        if vseg is not None:
+    if verified_report is not None and verified_report.segments:
+        for vseg in sorted(verified_report.segments, key=lambda s: (s.start, s.end, s.track_index)):
             if vseg.was_dropped or not vseg.verified_text.strip():
                 continue
-            word_tuples = _words_from_verified_text(seg, vseg.verified_text, vseg.was_modified)
-        else:
+            raw_seg = _find_matching_raw_segment(vseg, transcript)
+            if raw_seg is not None and raw_seg.words:
+                word_tuples = _words_from_verified_text(raw_seg, vseg.verified_text, vseg.was_modified)
+            else:
+                word_tuples = _distribute_words_evenly(vseg.verified_text, vseg.start, vseg.end)
+            for tok, w_start, w_end, prob in word_tuples:
+                _map_token(
+                    tok=tok,
+                    w_start=w_start,
+                    w_end=w_end,
+                    prob=prob,
+                    segment_id=vseg.segment_id or f"VSEG_{vseg.start:.2f}",
+                    track_index=vseg.track_index,
+                    speaker_label=vseg.speaker_label or "HOST",
+                    is_non_speech=False,
+                )
+    else:
+        for seg in sorted(transcript.merged_segments, key=lambda s: (s.start, s.end)):
             cleaned_txt, should_drop, _ = verify_segment_text(
                 seg.text, glossary_terms=[], start=seg.start, end=seg.end
             )
@@ -223,18 +317,17 @@ def remap_transcript_to_edm(
             word_tuples = _words_from_verified_text(
                 seg, cleaned_txt, was_modified=(cleaned_txt.lower() != seg.text.strip().lower())
             )
-
-        for tok, w_start, w_end, prob in word_tuples:
-            _map_token(
-                tok=tok,
-                w_start=w_start,
-                w_end=w_end,
-                prob=prob,
-                segment_id=seg.segment_id or f"SEG_{seg.start:.2f}",
-                track_index=seg.track_index,
-                speaker_label=seg.speaker_label or "HOST",
-                is_non_speech=False,
-            )
+            for tok, w_start, w_end, prob in word_tuples:
+                _map_token(
+                    tok=tok,
+                    w_start=w_start,
+                    w_end=w_end,
+                    prob=prob,
+                    segment_id=seg.segment_id or f"SEG_{seg.start:.2f}",
+                    track_index=seg.track_index,
+                    speaker_label=seg.speaker_label or "HOST",
+                    is_non_speech=False,
+                )
 
     # Inject verified YouTube-style expressions ([laughs], [inaudible], [sighs], [gasps], [screams])
     if verified_report is not None and verified_report.non_speech_cues:

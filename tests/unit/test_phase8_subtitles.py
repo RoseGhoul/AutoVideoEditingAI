@@ -314,6 +314,34 @@ def test_multitrack_srt_ass_separation_whisper_norm_and_dark_souls_pack(tmp_path
     assert "Style: Speaker2" in ass_txt
     assert ",Speaker2," in ass_txt
 
+    # 5) Regression: extra segment inserted in VerifiedTranscriptReport NEVER shifts subsequent speaker/timestamps
+    from schemas.phase8 import VerifiedSegmentContext, VerifiedTranscriptReport
+
+    vrep = VerifiedTranscriptReport(
+        created_at="2026-12-26T00:00:00Z",
+        media_id="sub_unit_01",
+        source_path="sample.mp4",
+        segments=[
+            VerifiedSegmentContext(
+                segment_id="S0001", track_index=2, speaker_label="HOST",
+                start=12.0, end=14.0, original_text="First", verified_text="First host line",
+            ),
+            VerifiedSegmentContext(
+                segment_id="S0002", track_index=3, speaker_label="TEAMMATE",
+                start=15.0, end=16.0, original_text="Inserted", verified_text="Inserted pass2 line",
+            ),
+            VerifiedSegmentContext(
+                segment_id="S0003", track_index=3, speaker_label="TEAMMATE",
+                start=41.0, end=43.0, original_text="Second", verified_text="Second teammate line",
+            ),
+        ],
+    )
+    v_words, _, _ = remap_transcript_to_edm(_make_transcript(tmp_path), edm, verified_report=vrep)
+    v_cues = build_subtitle_cues(v_words, edm, style)
+    t3_texts = [c.text for c in v_cues if c.track_index == 3]
+    assert any("Second teammate line" in t for t in t3_texts)
+    assert all(c.speaker_label == "TEAMMATE" for c in v_cues if "Second teammate" in c.text)
+
 
 @pytest.mark.unit
 def test_subtitle_verifier_repairs_gaming_terms_translates_slang_and_injects_laughs(tmp_path: Path) -> None:
