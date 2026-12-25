@@ -709,6 +709,137 @@ def _handle_rough_cut(req: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _handle_attach_subtitles(req: dict[str, Any]) -> dict[str, Any]:
+    """Import an exported .srt subtitle track into an isolated AVE_* DaVinci Resolve project."""
+    srt_path = str(req.get("srt_path") or "")
+    expected_project_name = req.get("expected_project_name")
+    expected_timeline_name = req.get("expected_timeline_name")
+    subtitle_track_name = str(req.get("subtitle_track_name") or "S1_AI_Subtitles")
+
+    result: dict[str, Any] = {
+        "attempted": True,
+        "connected": False,
+        "project_name": None,
+        "timeline_name": None,
+        "srt_imported_to_media_pool": False,
+        "subtitle_track_added": False,
+        "subtitle_items_placed": 0,
+        "fusion_template_exported": bool(req.get("fusion_template_exported", False)),
+        "warnings": [],
+        "error": None,
+    }
+
+    resolve, err = _connect_resolve()
+    if err or resolve is None:
+        result["error"] = err
+        return result
+    result["connected"] = True
+
+    pm = resolve.GetProjectManager()
+    project = None
+    if pm is not None:
+        if expected_project_name:
+            curr = pm.GetCurrentProject()
+            if curr and curr.GetName() == expected_project_name:
+                project = curr
+            else:
+                project = pm.LoadProject(str(expected_project_name))
+        else:
+            project = pm.GetCurrentProject()
+
+    if project is None:
+        result["error"] = f"Target DaVinci Resolve project not found/loaded ({expected_project_name or 'current'})."
+        return result
+
+    proj_name = str(project.GetName() or "")
+    result["project_name"] = proj_name
+    # Safety guardrail: never modify non-AVE user projects without explicit target match
+    if not expected_project_name and not proj_name.startswith("AVE_"):
+        result["error"] = (
+            f"Safety guard: active project '{proj_name}' is not an isolated AVE_* project. "
+            "Pass --project-name explicitly or run rough-cut first."
+        )
+        return result
+
+    timeline = None
+    if expected_timeline_name:
+        tl_count = int(project.GetTimelineCount() or 0)
+        for idx in range(1, tl_count + 1):
+            tl = project.GetTimelineByIndex(idx)
+            if tl and tl.GetName() == expected_timeline_name:
+                timeline = tl
+                project.SetCurrentTimeline(tl)
+                break
+    if timeline is None:
+        timeline = project.GetCurrentTimeline()
+
+    if timeline is None:
+        result["error"] = "No active timeline available in target DaVinci Resolve project."
+        return result
+    result["timeline_name"] = str(timeline.GetName() or "")
+
+    media_pool = project.GetMediaPool()
+    if media_pool is None:
+        result["error"] = "project.GetMediaPool() returned None."
+        return result
+
+    if not os.path.isfile(srt_path):
+        result["error"] = f"SRT file not found: {srt_path}"
+        return result
+
+    imported_srt = media_pool.ImportMedia([srt_path]) or []
+    if not imported_srt:
+        result["error"] = f"MediaPool.ImportMedia failed for SRT file '{srt_path}'."
+        return result
+    result["srt_imported_to_media_pool"] = True
+    srt_item = imported_srt[0]
+
+    # Ensure a subtitle track exists and name it cleanly
+    sub_count = int(timeline.GetTrackCount("subtitle") or 0)
+    if sub_count < 1:
+        added = bool(timeline.AddTrack("subtitle"))
+        result["subtitle_track_added"] = added
+        sub_count = int(timeline.GetTrackCount("subtitle") or 0)
+    else:
+        result["subtitle_track_added"] = True
+
+    if sub_count >= 1:
+        try:
+            timeline.SetTrackName("subtitle", 1, subtitle_track_name)
+        except Exception:
+            pass
+
+    tl_start = int(timeline.GetStartFrame() or 0)
+    placed_items: list[Any] = []
+    try:
+        placed_items = (
+            media_pool.AppendToTimeline(
+                [{"mediaPoolItem": srt_item, "trackIndex": 1, "recordFrame": tl_start}]
+            )
+            or []
+        )
+    except Exception as exc:
+        result["warnings"].append(f"AppendToTimeline(dict) for SRT raised: {exc}")
+
+    if not placed_items:
+        try:
+            placed_items = media_pool.AppendToTimeline([srt_item]) or []
+        except Exception as exc:
+            result["warnings"].append(f"AppendToTimeline([srt_item]) raised: {exc}")
+
+    observed_sub_items = timeline.GetItemListInTrack("subtitle", 1) or []
+    result["subtitle_items_placed"] = len(observed_sub_items)
+    if result["subtitle_items_placed"] == 0:
+        result["warnings"].append(
+            "SRT imported cleanly into Media Pool and subtitle track created, but Resolve Scripting API "
+            "did not auto-place SRT items onto Subtitle Track 1; drag the imported .srt from Media Pool "
+            "onto S1_AI_Subtitles (or use Timeline -> Import Subtitle)."
+        )
+
+    pm.SaveProject()
+    return result
+
+
 def main() -> int:
     try:
         raw_input = sys.stdin.read()
@@ -722,6 +853,8 @@ def main() -> int:
             result = _handle_import_fcpxml(request)
         elif action == "execute_rough_cut":
             result = _handle_rough_cut(request)
+        elif action == "attach_subtitles":
+            result = _handle_attach_subtitles(request)
         else:
             result = {"success": False, "error": f"Unknown bridge action: {action!r}"}
         _emit(result)

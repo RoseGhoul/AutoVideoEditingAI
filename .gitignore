@@ -17,6 +17,7 @@ config/local.yaml
 # Runtime workspace, media, and model caches (never commit raw footage or caches)
 workspace/
 !workspace/.gitkeep
+meme/
 *.mp4
 *.mkv
 *.mov

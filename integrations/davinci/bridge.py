@@ -27,6 +27,7 @@ from schemas.phase0 import (
     TrackSummary,
 )
 from schemas.phase7 import EditDecisionManifest, RoughCutExecutionReport
+from schemas.phase8 import ResolveSubtitleImportResult
 
 logger = logging.getLogger("ave.resolve.bridge")
 
@@ -569,3 +570,24 @@ class ResolveBridgeClient:
             warnings=warnings,
             error=None if overall_success else "; ".join(sync_validation.discrepancies) or None,
         )
+
+    def attach_subtitles(
+        self,
+        srt_path: Path,
+        fusion_template_path: Path | None = None,
+        expected_project_name: str | None = None,
+        expected_timeline_name: str | None = None,
+        subtitle_track_name: str = "S1_AI_Subtitles",
+    ) -> ResolveSubtitleImportResult:
+        """Import a Phase 8 .srt file into an isolated DaVinci Resolve project and subtitle track."""
+        raw = self._invoke(
+            {
+                "action": "attach_subtitles",
+                "srt_path": str(srt_path.resolve()),
+                "expected_project_name": expected_project_name,
+                "expected_timeline_name": expected_timeline_name,
+                "subtitle_track_name": subtitle_track_name,
+                "fusion_template_exported": bool(fusion_template_path and fusion_template_path.is_file()),
+            }
+        )
+        return ResolveSubtitleImportResult.model_validate(raw)

@@ -1,4 +1,4 @@
-"""CLI entry point for Auto Video Editing AI (Phases 0–7)."""
+"""CLI entry point for Auto Video Editing AI (Phases 0–8)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from pathlib import Path
 
 from agents.audio_analyst.pipeline import analyze_audio_intelligence
 from agents.story_director.pipeline import direct_story
+from agents.subtitle_designer.pipeline import generate_subtitles
+from agents.subtitle_designer.styles import SUBTITLE_STYLES
 from agents.transcript_analyst.benchmark import benchmark_whisper_hardware
 from agents.transcript_analyst.pipeline import transcribe_media
 from agents.visual_analyst.pipeline import analyze_visual_intelligence
@@ -900,13 +902,124 @@ def cmd_rough_cut(args: argparse.Namespace) -> int:
         print("Warnings:")
         for w in report.warnings[:8]:
             print(f"  - {w}")
+
+    if args.with_subtitles and report.success:
+        sub_manifest = generate_subtitles(
+            source_path=video_path,
+            config=config,
+            project_root=root,
+            profile_name=args.profile,
+            style_name=args.subtitle_style,
+            edm_override=edm,
+            apply_to_resolve=not args.dry_run,
+            resolve_project_name=report.project_name,
+            resolve_timeline_name=report.timeline_name,
+            ocr_enabled=False if args.no_ocr else None,
+            track_role_overrides=overrides or None,
+            force=True,
+        )
+        print("=== Phase 8 Attached Subtitles ===")
+        print(
+            f"Style / Cues    : {sub_manifest.style_name} | {len(sub_manifest.cues)} cues "
+            f"(words retained={sub_manifest.retained_words}/{sub_manifest.total_source_words}, "
+            f"highlighted={sub_manifest.highlighted_word_count}) | sync_valid={sub_manifest.sync_validation.is_valid}"
+        )
+        print(f"SRT / ASS       : {sub_manifest.srt_path} | {sub_manifest.ass_path}")
+        print(f"Fusion Template : {sub_manifest.fusion_template_path}")
+        if sub_manifest.resolve_import:
+            ri = sub_manifest.resolve_import
+            print(
+                f"Resolve Import  : media_pool={ri.srt_imported_to_media_pool} | "
+                f"track_added={ri.subtitle_track_added} | items_placed={ri.subtitle_items_placed}"
+            )
+            for rw in ri.warnings:
+                print(f"  - {rw}")
     return 0 if report.success else 1
+
+
+def cmd_subtitles(args: argparse.Namespace) -> int:
+    root = get_project_root()
+    config = load_config(project_root=root)
+    logger = setup_logging(config, root)
+
+    video_path = Path(args.video)
+    if not video_path.is_absolute():
+        video_path = (root / video_path).resolve()
+    if not video_path.is_file():
+        logger.error("Input video not found: %s", video_path)
+        return 2
+
+    try:
+        overrides = parse_track_roles_arg(args.track_roles)
+    except ValueError as exc:
+        logger.error("Invalid --track-roles argument: %s", exc)
+        return 2
+
+    try:
+        manifest = generate_subtitles(
+            source_path=video_path,
+            config=config,
+            project_root=root,
+            profile_name=args.profile,
+            style_name=args.style,
+            target_duration_seconds=args.target_duration,
+            apply_to_resolve=args.apply_resolve,
+            resolve_project_name=args.project_name,
+            resolve_timeline_name=args.timeline_name,
+            ocr_enabled=False if args.no_ocr else None,
+            track_role_overrides=overrides or None,
+            force=args.force,
+        )
+    except Exception as exc:
+        logger.error("Phase 8 subtitle generation failed: %s", exc)
+        return 1
+
+    if args.json:
+        print(manifest.model_dump_json(indent=2))
+        return 0
+
+    sv = manifest.sync_validation
+    print("=== Phase 8 Intelligent Subtitle Engine Result ===")
+    print(f"Media ID        : {manifest.media_id} (cache_hit={manifest.cache_hit})")
+    print(f"Profile / Style : {manifest.profile_name} | style={manifest.style_name}")
+    print(
+        f"Remapping       : {manifest.retained_words}/{manifest.total_source_words} words kept "
+        f"({manifest.dropped_cut_words} dropped in cuts) -> {len(manifest.cues)} cues "
+        f"| highlighted={manifest.highlighted_word_count} | elapsed={manifest.elapsed_seconds:.2f}s"
+    )
+    print(
+        f"Sync Audit      : valid={sv.is_valid} (oob={sv.out_of_bounds_count}, overlaps={sv.overlap_count}, "
+        f"cut_crossings={sv.cut_boundary_crossing_count}, max_cps={sv.max_observed_cps})"
+    )
+    if manifest.cues:
+        print("Subtitle Preview (first 10 cues):")
+        for cue in manifest.cues[:10]:
+            hl = f" [HL: {', '.join(cue.highlighted_words)}]" if cue.highlighted_words else ""
+            print(
+                f"  #{cue.cue_index:03d} [{cue.clip_id}] {cue.start_seconds:6.2f}s–{cue.end_seconds:6.2f}s "
+                f"({cue.chars_per_second:4.1f} cps): {' / '.join(cue.lines)}{hl}"
+            )
+    print(f"SRT Export      : {manifest.srt_path}")
+    print(f"ASS Export      : {manifest.ass_path}")
+    print(f"Fusion Template : {manifest.fusion_template_path}")
+    if manifest.resolve_import and manifest.resolve_import.attempted:
+        ri = manifest.resolve_import
+        print(
+            f"Resolve Import  : connected={ri.connected} | project={ri.project_name} | "
+            f"timeline={ri.timeline_name} | media_pool={ri.srt_imported_to_media_pool} | "
+            f"sub_track={ri.subtitle_track_added} | placed={ri.subtitle_items_placed} | error={ri.error}"
+        )
+    if manifest.warnings:
+        print("Warnings:")
+        for w in manifest.warnings:
+            print(f"  - {w}")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ave",
-        description="Auto Video Editing AI — CLI (Phases 0–7)",
+        description="Auto Video Editing AI — CLI (Phases 0–8)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1089,8 +1202,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_cut.add_argument("--no-ocr", action="store_true", help="Disable RapidOCR if Phase 4 has not run yet")
     p_cut.add_argument("--track-roles", default=None, help="Optional Phase 1 track role overrides")
     p_cut.add_argument("--force-direct", action="store_true", help="Bypass Phase 6 cache before building EDM")
+    p_cut.add_argument("--with-subtitles", action="store_true", help="Also generate and attach Phase 8 subtitles")
+    p_cut.add_argument(
+        "--subtitle-style",
+        choices=sorted(SUBTITLE_STYLES.keys()),
+        default=None,
+        help="Optional Phase 8 subtitle style preset when --with-subtitles is used",
+    )
     p_cut.add_argument("--json", action="store_true", help="Print full RoughCutExecutionReport as JSON")
     p_cut.set_defaults(func=cmd_rough_cut)
+
+    p_sub = sub.add_parser(
+        "subtitles",
+        help="Phase 8: Remap word-level subtitles onto edited cuts, export SRT/ASS/Fusion Text+, and import to Resolve",
+    )
+    p_sub.add_argument("--video", required=True, help="Path to raw video recording")
+    p_sub.add_argument(
+        "--profile",
+        default="gameplay",
+        help=f"Editing profile name or YAML path (available: {', '.join(list_available_profiles(get_project_root()))})",
+    )
+    p_sub.add_argument(
+        "--style",
+        choices=sorted(SUBTITLE_STYLES.keys()),
+        default=None,
+        help="Subtitle style preset (auto-selected from profile if omitted)",
+    )
+    p_sub.add_argument("--target-duration", type=float, default=None, help="Optional target rough-cut duration in seconds")
+    p_sub.add_argument("--apply-resolve", action="store_true", help="Import generated .srt into DaVinci Resolve project")
+    p_sub.add_argument("--project-name", default=None, help="Target Resolve project name (defaults to active AVE_* project)")
+    p_sub.add_argument("--timeline-name", default=None, help="Target Resolve timeline name (defaults to active timeline)")
+    p_sub.add_argument("--no-ocr", action="store_true", help="Disable RapidOCR if Phase 4 has not run yet")
+    p_sub.add_argument("--track-roles", default=None, help="Optional Phase 1 track role overrides")
+    p_sub.add_argument("--force", action="store_true", help="Bypass Phase 8 subtitle cache")
+    p_sub.add_argument("--json", action="store_true", help="Print full SubtitleManifest as JSON")
+    p_sub.set_defaults(func=cmd_subtitles)
 
     return parser
 
