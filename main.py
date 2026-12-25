@@ -10,6 +10,8 @@ from pathlib import Path
 
 from agents.audio_analyst.pipeline import analyze_audio_intelligence
 from agents.comedy_director.pipeline import run_creative_sfx_pipeline, sync_project_asset_library
+from agents.creative_editor.pipeline import run_creative_edit_pipeline
+from agents.creative_editor.presets import CREATIVE_PRESETS
 from agents.story_director.pipeline import direct_story
 from agents.subtitle_designer.pipeline import generate_subtitles
 from agents.subtitle_designer.styles import SUBTITLE_STYLES
@@ -1241,6 +1243,99 @@ def cmd_add_sfx(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_polish(args: argparse.Namespace) -> int:
+    root = get_project_root()
+    config = load_config(project_root=root)
+    logger = setup_logging(config, root)
+
+    video_path = Path(args.video)
+    if not video_path.is_absolute():
+        video_path = (root / video_path).resolve()
+    if not video_path.is_file():
+        logger.error("Input video not found: %s", video_path)
+        return 2
+
+    try:
+        overrides = parse_track_roles_arg(args.track_roles)
+    except ValueError as exc:
+        logger.error("Invalid --track-roles argument: %s", exc)
+        return 2
+
+    music_path = Path(args.music).resolve() if args.music else None
+    preview_out = Path(args.render_preview).resolve() if args.render_preview else None
+
+    try:
+        manifest = run_creative_edit_pipeline(
+            source_path=video_path,
+            config=config,
+            project_root=root,
+            profile_name=args.profile,
+            preset_name=args.preset,
+            intensity_override=args.intensity,
+            music_asset_path=music_path,
+            target_duration_seconds=args.target_duration,
+            render_stems=args.render_stems,
+            apply_to_resolve=args.apply_resolve,
+            resolve_project_name=args.project_name,
+            resolve_timeline_name=args.timeline_name,
+            render_preview_mp4=preview_out,
+            ocr_enabled=False if args.no_ocr else None,
+            track_role_overrides=overrides or None,
+            force=args.force,
+        )
+    except Exception as exc:
+        logger.error("Phase 10 creative editing & audio mixing failed: %s", exc)
+        return 1
+
+    if args.json:
+        print(manifest.model_dump_json(indent=2))
+        return 0
+
+    non_hard_tr = [t for t in manifest.transitions if t.transition_type != "hard_cut"]
+    am = manifest.audio_mix
+    print("=== Phase 10 Creative Editing & Audio Mixing Result (V0.5) ===")
+    print(f"Media ID        : {manifest.media_id} (cache_hit={manifest.cache_hit})")
+    print(
+        f"Profile / Preset: {manifest.profile_name} | preset={manifest.preset_name} "
+        f"(intensity={manifest.intensity_scale:.2f}) | elapsed={manifest.elapsed_seconds:.2f}s"
+    )
+    print(
+        f"Visual FX       : {len(manifest.visual_effects)} planned | "
+        f"Transitions: {len(non_hard_tr)} non-cut / {len(manifest.transitions)} boundaries | "
+        f"Fusion Templates: {len(manifest.fusion_templates)}"
+    )
+    for fx in manifest.visual_effects[:12]:
+        print(
+            f"  [{fx.effect_id}] {fx.effect_type:16s} @{fx.output_start_seconds:6.2f}s-{fx.output_end_seconds:6.2f}s "
+            f"(zoom={fx.zoom_factor:.2f}x, via={fx.resolve_strategy}) — {fx.reason}"
+        )
+    for tr in non_hard_tr[:8]:
+        print(
+            f"  [{tr.transition_id}] {tr.transition_type:14s} @{tr.output_time_seconds:6.2f}s "
+            f"({tr.duration_seconds:.2f}s) — {tr.reason}"
+        )
+    print(
+        f"Audio Mix       : target={am.target_integrated_lufs:.1f} LUFS (voice={am.dialogue_target_lufs:.1f} LUFS) | "
+        f"voice_gain={am.voice_gain_db:+.1f} dB, game_gain={am.game_gain_db:+.1f} dB, "
+        f"duck_windows={len(am.duck_windows)}, stems={len(am.processed_stems)}"
+    )
+    for m in am.track_measurements:
+        print(
+            f"  - A{m.track_index} [{m.track_role}]: measured={m.measured_integrated_lufs:.1f} LUFS "
+            f"(peak={m.measured_peak_dbfs:.1f} dBFS) -> target={m.target_lufs:.1f} LUFS (gain={m.recommended_gain_db:+.1f} dB)"
+        )
+    if manifest.resolve_result and manifest.resolve_result.attempted:
+        rr = manifest.resolve_result
+        print(
+            f"Resolve Apply   : connected={rr.connected} | zooms={rr.zooms_applied}/{rr.zooms_requested} | "
+            f"freezes={rr.freeze_frames_placed}/{rr.freeze_frames_requested} | "
+            f"tr_markers={rr.transition_markers_placed} | stems={rr.audio_stems_placed} | error={rr.error}"
+        )
+    if manifest.preview_mp4_path:
+        print(f"Preview MP4     : {manifest.preview_mp4_path}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ave",
@@ -1534,6 +1629,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_sfx.add_argument("--force", action="store_true", help="Bypass Phase 9 placement cache")
     p_sfx.add_argument("--json", action="store_true", help="Print full CreativePlacementManifest as JSON")
     p_sfx.set_defaults(func=cmd_add_sfx)
+
+    p_pol = sub.add_parser(
+        "polish",
+        help="Phase 10 (V0.5): Creative editing (zooms, freeze frames, transitions, Fusion macros) & LUFS audio mixing",
+    )
+    p_pol.add_argument("--video", required=True, help="Path to raw video recording")
+    p_pol.add_argument(
+        "--profile",
+        default="gameplay",
+        help=f"Editing profile name or YAML path (available: {', '.join(list_available_profiles(get_project_root()))})",
+    )
+    p_pol.add_argument(
+        "--preset",
+        choices=sorted(CREATIVE_PRESETS.keys()),
+        default=None,
+        help="Creative editing preset (auto-selected from profile if omitted)",
+    )
+    p_pol.add_argument(
+        "--intensity",
+        type=float,
+        default=None,
+        help="User effect intensity multiplier 0.0 (off) to 1.5 (hype)",
+    )
+    p_pol.add_argument("--music", default=None, help="Optional background music audio file path")
+    p_pol.add_argument("--target-duration", type=float, default=None, help="Optional target rough-cut duration in seconds")
+    p_pol.add_argument("--render-stems", action="store_true", help="Render normalized/ducked stereo WAV stems via FFmpeg")
+    p_pol.add_argument("--apply-resolve", action="store_true", help="Apply zooms, freeze stills, transition markers, and audio stems in Resolve")
+    p_pol.add_argument("--render-preview", default=None, help="Optional path to render polished playable MP4 preview")
+    p_pol.add_argument("--project-name", default=None, help="Target Resolve project name (defaults to active AVE_* project)")
+    p_pol.add_argument("--timeline-name", default=None, help="Target Resolve timeline name (defaults to active timeline)")
+    p_pol.add_argument("--no-ocr", action="store_true", help="Disable RapidOCR if Phase 4 has not run yet")
+    p_pol.add_argument("--track-roles", default=None, help="Optional Phase 1 track role overrides")
+    p_pol.add_argument("--force", action="store_true", help="Bypass Phase 10 creative edit cache")
+    p_pol.add_argument("--json", action="store_true", help="Print full CreativeEditManifest as JSON")
+    p_pol.set_defaults(func=cmd_polish)
 
     return parser
 

@@ -1026,6 +1026,236 @@ def _handle_attach_creative_assets(req: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _handle_apply_creative_edits(request: dict[str, Any]) -> dict[str, Any]:
+    """Phase 10: Apply verified Resolve SDK transforms (ZoomX/ZoomY/DynamicZoomEase), freeze stills, transition markers, and mastered stems."""
+    result: dict[str, Any] = {
+        "attempted": True,
+        "connected": False,
+        "project_name": None,
+        "timeline_name": None,
+        "zooms_requested": 0,
+        "zooms_applied": 0,
+        "freeze_frames_requested": 0,
+        "freeze_frames_placed": 0,
+        "transition_markers_placed": 0,
+        "audio_stems_placed": 0,
+        "fusion_templates_exported": len(request.get("fusion_templates") or {}),
+        "warnings": [],
+        "error": None,
+    }
+
+    resolve, err = _connect_resolve()
+    if resolve is None:
+        result["error"] = err
+        return result
+    result["connected"] = True
+
+    pm = resolve.GetProjectManager()
+    if pm is None:
+        result["error"] = "GetProjectManager() returned None."
+        return result
+
+    expected_project = request.get("expected_project_name")
+    project = pm.GetCurrentProject()
+    if expected_project and (project is None or project.GetName() != expected_project):
+        loaded = pm.LoadProject(expected_project)
+        if loaded is not None:
+            project = loaded
+    if project is None:
+        result["error"] = "No active DaVinci Resolve project found."
+        return result
+
+    proj_name = project.GetName()
+    result["project_name"] = proj_name
+    if not str(proj_name).startswith("AVE_"):
+        result["error"] = (
+            f"Safety guardrail: refusing to modify non-AVE project '{proj_name}'. "
+            "Run Phase 7 `rough-cut` first to create an isolated AVE_* project."
+        )
+        return result
+
+    timeline = project.GetCurrentTimeline()
+    expected_tl = request.get("expected_timeline_name")
+    if expected_tl and (timeline is None or timeline.GetName() != expected_tl):
+        tl_count = int(project.GetTimelineCount() or 0)
+        for idx in range(1, tl_count + 1):
+            cand = project.GetTimelineByIndex(idx)
+            if cand is not None and cand.GetName() == expected_tl:
+                project.SetCurrentTimeline(cand)
+                timeline = cand
+                break
+    if timeline is None:
+        result["error"] = "No active timeline found in Resolve project."
+        return result
+    result["timeline_name"] = timeline.GetName()
+
+    tl_start = int(timeline.GetStartFrame() or 0)
+    media_pool = project.GetMediaPool()
+    root_folder = media_pool.GetRootFolder() if media_pool else None
+
+    visual_effects = list(request.get("visual_effects") or [])
+    transitions = list(request.get("transitions") or [])
+    processed_stems = dict((request.get("audio_mix") or {}).get("processed_stems") or {})
+
+    # 1. Apply verified static/dynamic zoom & reframe properties on V1 timeline items + markers
+    v1_items = list(timeline.GetItemListInTrack("video", 1) or [])
+    zoom_fx = [fx for fx in visual_effects if fx.get("effect_type") in ("punch_zoom", "slow_zoom", "reframe_vertical")]
+    result["zooms_requested"] = len(zoom_fx)
+
+    for fx in zoom_fx:
+        start_off = int(fx.get("output_start_frame") or 0)
+        end_off = int(fx.get("output_end_frame") or (start_off + 30))
+        abs_start = tl_start + start_off
+        zf = float(fx.get("zoom_factor") or 1.0)
+        fx_type = str(fx.get("effect_type") or "punch_zoom")
+
+        # Always add a visual Yellow marker on the timeline so the editor can review every zoom beat
+        try:
+            timeline.AddMarker(
+                start_off,
+                "Yellow",
+                f"{fx.get('effect_id')} {fx_type} ({zf:.2f}x)",
+                str(fx.get("reason") or "")[:180],
+                max(1, end_off - start_off),
+            )
+        except Exception:
+            pass
+
+        # Find owning V1 clip and apply verified Resolve SDK SetProperty keys
+        for item in v1_items:
+            try:
+                it_s = int(item.GetStart())
+                it_e = int(item.GetEnd())
+            except Exception:
+                continue
+            if it_s <= abs_start < it_e:
+                try:
+                    ok_g = item.SetProperty("ZoomGang", True)
+                    ok_x = item.SetProperty("ZoomX", zf)
+                    ok_y = item.SetProperty("ZoomY", zf)
+                    if fx_type == "slow_zoom":
+                        item.SetProperty("DynamicZoomEase", 3)  # DYNAMIC_ZOOM_EASE_IN_AND_OUT
+                    if ok_x or ok_y or ok_g:
+                        result["zooms_applied"] += 1
+                except Exception as exc:
+                    result["warnings"].append(f"SetProperty zoom failed for {fx.get('effect_id')}: {exc}")
+                break
+
+    # 2. Place freeze-frame still PNGs on dedicated V2_AI_Creative_FX track (100% editable in Resolve!)
+    freeze_fx = [
+        fx for fx in visual_effects
+        if fx.get("effect_type") == "freeze_frame" and fx.get("freeze_still_path") and os.path.isfile(str(fx.get("freeze_still_path")))
+    ]
+    result["freeze_frames_requested"] = len(freeze_fx)
+    if freeze_fx and media_pool is not None:
+        fx_folder = None
+        if root_folder is not None:
+            for sub in (root_folder.GetSubFolderList() or []):
+                if sub.GetName() == "AVE_Creative_FX":
+                    fx_folder = sub
+                    break
+            if fx_folder is None:
+                fx_folder = media_pool.AddSubFolder(root_folder, "AVE_Creative_FX")
+            if fx_folder is not None:
+                media_pool.SetCurrentFolder(fx_folder)
+
+        existing_v = int(timeline.GetTrackCount("video") or 1)
+        timeline.AddTrack("video")
+        fx_v_idx = int(timeline.GetTrackCount("video") or (existing_v + 1))
+        timeline.SetTrackName("video", fx_v_idx, f"V{fx_v_idx}_AI_Creative_FX")
+
+        for fx in freeze_fx:
+            still_path = str(fx.get("freeze_still_path"))
+            imported = media_pool.ImportMedia([still_path]) or []
+            if not imported:
+                result["warnings"].append(f"Failed to import freeze still {still_path}")
+                continue
+            start_off = int(fx.get("output_start_frame") or 0)
+            end_off = max(start_off + 15, int(fx.get("output_end_frame") or (start_off + 42)))
+            try:
+                timeline.AddMarker(
+                    start_off,
+                    "Red",
+                    f"{fx.get('effect_id')} freeze_frame",
+                    str(fx.get("reason") or "")[:180],
+                    max(1, end_off - start_off),
+                )
+                media_pool.AppendToTimeline(
+                    [
+                        {
+                            "mediaPoolItem": imported[0],
+                            "mediaType": 1,
+                            "trackIndex": fx_v_idx,
+                            "startFrame": 0,
+                            "endFrame": max(1, end_off - start_off),
+                            "recordFrame": tl_start + start_off,
+                        }
+                    ]
+                )
+                result["freeze_frames_placed"] += 1
+            except Exception as exc:
+                result["warnings"].append(f"Freeze frame placement failed for {fx.get('effect_id')}: {exc}")
+
+    # 3. Mark planned transitions on the timeline (Resolve Python API has no direct AddTransition() call)
+    for tr in transitions:
+        if tr.get("transition_type") == "hard_cut":
+            continue
+        try:
+            ok = timeline.AddMarker(
+                int(tr.get("output_frame_offset") or 0),
+                "Purple",
+                f"{tr.get('transition_id')} {tr.get('transition_type')} ({tr.get('duration_seconds')}s)",
+                str(tr.get("reason") or "")[:180],
+                1,
+            )
+            if ok:
+                result["transition_markers_placed"] += 1
+        except Exception as exc:
+            result["warnings"].append(f"Transition marker failed for {tr.get('transition_id')}: {exc}")
+
+    # 4. Import non-destructive normalized/ducked audio stems onto dedicated editable stereo tracks
+    if processed_stems and media_pool is not None:
+        if root_folder is not None:
+            mix_folder = None
+            for sub in (root_folder.GetSubFolderList() or []):
+                if sub.GetName() == "AVE_Audio_Mix":
+                    mix_folder = sub
+                    break
+            if mix_folder is None:
+                mix_folder = media_pool.AddSubFolder(root_folder, "AVE_Audio_Mix")
+            if mix_folder is not None:
+                media_pool.SetCurrentFolder(mix_folder)
+
+        for stem_label, stem_path in processed_stems.items():
+            if not stem_path or not os.path.isfile(str(stem_path)):
+                continue
+            imported = media_pool.ImportMedia([str(stem_path)]) or []
+            if not imported:
+                continue
+            try:
+                timeline.AddTrack("audio", "stereo")
+                a_idx = int(timeline.GetTrackCount("audio") or 1)
+                timeline.SetTrackName("audio", a_idx, f"A{a_idx}_AI_{stem_label}")
+                media_pool.AppendToTimeline(
+                    [
+                        {
+                            "mediaPoolItem": imported[0],
+                            "mediaType": 2,
+                            "trackIndex": a_idx,
+                            "recordFrame": tl_start,
+                        }
+                    ]
+                )
+                result["audio_stems_placed"] += 1
+            except Exception as exc:
+                result["warnings"].append(f"Audio stem placement failed for {stem_label}: {exc}")
+
+    if root_folder is not None:
+        media_pool.SetCurrentFolder(root_folder)
+    pm.SaveProject()
+    return result
+
+
 def main() -> int:
     try:
         raw_input = sys.stdin.read()
@@ -1043,6 +1273,8 @@ def main() -> int:
             result = _handle_attach_subtitles(request)
         elif action == "attach_creative_assets":
             result = _handle_attach_creative_assets(request)
+        elif action == "apply_creative_edits":
+            result = _handle_apply_creative_edits(request)
         else:
             result = {"success": False, "error": f"Unknown bridge action: {action!r}"}
         _emit(result)

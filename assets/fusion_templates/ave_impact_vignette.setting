@@ -1,0 +1,35 @@
+{
+	Tools = ordered() {
+		AVE_ImpactVignette = MacroOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput {
+					SourceOp = "AVE_VignetteCC",
+					Source = "Input",
+				},
+			},
+			Outputs = {
+				MainOutput1 = InstanceOutput {
+					SourceOp = "AVE_VignetteCC",
+					Source = "Output",
+				},
+			},
+			Tools = ordered() {
+				AVE_VignetteMask = EllipseMask {
+					Inputs = {
+						Invert = Input { Value = 1, },
+						SoftEdge = Input { Value = 0.25, },
+						Width = Input { Value = 0.85, },
+						Height = Input { Value = 0.85, },
+					},
+				},
+				AVE_VignetteCC = ColorCorrector {
+					Inputs = {
+						EffectMask = Input { SourceOp = "AVE_VignetteMask", Source = "Mask", },
+						MasterRGBGain = Input { Value = 0.65, },
+					},
+				},
+			},
+		},
+	},
+	ActiveTool = "AVE_ImpactVignette"
+}

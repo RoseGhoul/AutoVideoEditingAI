@@ -29,6 +29,7 @@ from schemas.phase0 import (
 from schemas.phase7 import EditDecisionManifest, RoughCutExecutionReport
 from schemas.phase8 import ResolveSubtitleImportResult
 from schemas.phase9 import CreativePlacementDecision, ResolveCreativeImportResult
+from schemas.phase10 import CreativeEditManifest, ResolveCreativeEditResult
 
 logger = logging.getLogger("ave.resolve.bridge")
 
@@ -609,3 +610,23 @@ class ResolveBridgeClient:
             }
         )
         return ResolveCreativeImportResult.model_validate(raw)
+
+    def apply_creative_edits(
+        self,
+        creative_manifest: CreativeEditManifest,
+        expected_project_name: str | None = None,
+        expected_timeline_name: str | None = None,
+    ) -> ResolveCreativeEditResult:
+        """Apply Phase 10 creative zooms, freeze stills, transition markers, and audio stems in DaVinci Resolve."""
+        raw = self._invoke(
+            {
+                "action": "apply_creative_edits",
+                "visual_effects": [fx.model_dump() for fx in creative_manifest.visual_effects],
+                "transitions": [tr.model_dump() for tr in creative_manifest.transitions],
+                "audio_mix": creative_manifest.audio_mix.model_dump(),
+                "fusion_templates": creative_manifest.fusion_templates,
+                "expected_project_name": expected_project_name,
+                "expected_timeline_name": expected_timeline_name,
+            }
+        )
+        return ResolveCreativeEditResult.model_validate(raw)

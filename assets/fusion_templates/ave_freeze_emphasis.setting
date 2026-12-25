@@ -1,0 +1,33 @@
+{
+	Tools = ordered() {
+		AVE_FreezeEmphasis = MacroOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput {
+					SourceOp = "AVE_FreezeGrade",
+					Source = "Input",
+				},
+			},
+			Outputs = {
+				MainOutput1 = InstanceOutput {
+					SourceOp = "AVE_FreezeXform",
+					Source = "Output",
+				},
+			},
+			Tools = ordered() {
+				AVE_FreezeGrade = ColorCorrector {
+					Inputs = {
+						WheelSaturation1 = Input { Value = 0.25, },
+						MasterRGBContrast = Input { Value = 1.12, },
+					},
+				},
+				AVE_FreezeXform = Transform {
+					Inputs = {
+						Input = Input { SourceOp = "AVE_FreezeGrade", Source = "Output", },
+						Size = Input { Value = 1.08, },
+					},
+				},
+			},
+		},
+	},
+	ActiveTool = "AVE_FreezeEmphasis"
+}

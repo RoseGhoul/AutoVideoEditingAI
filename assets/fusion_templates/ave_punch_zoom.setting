@@ -1,0 +1,33 @@
+{
+	Tools = ordered() {
+		AVE_PunchZoom = MacroOperator {
+			Inputs = ordered() {
+				MainInput1 = InstanceInput {
+					SourceOp = "AVE_ZoomXform",
+					Source = "Input",
+				},
+				ZoomAmount = InstanceInput {
+					SourceOp = "AVE_ZoomXform",
+					Source = "Size",
+					Default = 1.18,
+				},
+			},
+			Outputs = {
+				MainOutput1 = InstanceOutput {
+					SourceOp = "AVE_ZoomXform",
+					Source = "Output",
+				},
+			},
+			Tools = ordered() {
+				AVE_ZoomXform = Transform {
+					CtrlWZoom = false,
+					Inputs = {
+						Size = Input { Value = 1.18, },
+						Edges = Input { Value = 1, },
+					},
+				},
+			},
+		},
+	},
+	ActiveTool = "AVE_PunchZoom"
+}
