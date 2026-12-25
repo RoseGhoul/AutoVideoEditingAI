@@ -371,14 +371,16 @@ def build_subtitle_cues(
         current.append(w)
     _flush()
 
-    # Restore chronological playback order across tracks before finalizing non-overlapping cues
+    # Restore chronological playback order across tracks before finalizing per-track non-overlapping cues
     groups.sort(key=lambda g: (g[0].output_start, g[0].track_index))
 
     cues: list[SubtitleCue] = []
-    prev_ended_sentence = True
+    last_idx_by_track: dict[int, int] = {}
+    prev_ended_by_track: dict[int, bool] = {}
 
     for idx, grp in enumerate(groups, start=1):
         clip = clip_by_id[grp[0].clip_id]
+        track_idx = grp[0].track_index
         speaker = grp[0].speaker_label or "HOST"
 
         start_s = max(clip.output_start_seconds, grp[0].output_start)
@@ -389,21 +391,27 @@ def build_subtitle_cues(
             max(raw_end_s, min(start_s + style.min_cue_duration_seconds, raw_end_s + 0.35)),
         )
         desired_end = max_tail_end
-        if idx < len(groups) and groups[idx][0].clip_id == clip.clip_id:
-            next_start = groups[idx][0].output_start
-            desired_end = min(desired_end, max(raw_end_s, next_start - 0.02))
+        # Look ahead only to the next cue on the SAME audio track so simultaneous speakers don't clip each other
+        for nxt_i in range(idx, len(groups)):
+            if groups[nxt_i][0].track_index == track_idx and groups[nxt_i][0].clip_id == clip.clip_id:
+                next_start = groups[nxt_i][0].output_start
+                desired_end = min(desired_end, max(raw_end_s, next_start - 0.02))
+                break
         end_s = round(max(start_s + 0.05, min(clip.output_end_seconds, desired_end)), 3)
         start_s = round(start_s, 3)
 
-        # Guarantee strict monotonicity vs previous cue
-        if cues and start_s < cues[-1].end_seconds:
-            if cues[-1].clip_id == clip.clip_id:
-                cues[-1] = cues[-1].model_copy(update={"end_seconds": round(max(cues[-1].start_seconds + 0.05, start_s - 0.01), 3)})
-            start_s = round(max(start_s, cues[-1].end_seconds), 3)
+        # Guarantee strict monotonicity per audio track
+        prev_pos = last_idx_by_track.get(track_idx)
+        if prev_pos is not None and start_s < cues[prev_pos].end_seconds:
+            if cues[prev_pos].clip_id == clip.clip_id:
+                cues[prev_pos] = cues[prev_pos].model_copy(
+                    update={"end_seconds": round(max(cues[prev_pos].start_seconds + 0.05, start_s - 0.01), 3)}
+                )
+            start_s = round(max(start_s, cues[prev_pos].end_seconds), 3)
             if end_s <= start_s:
                 end_s = round(min(clip.output_end_seconds, start_s + 0.08), 3)
 
-        cleaned = _clean_cue_text(grp, capitalize_start=prev_ended_sentence)
+        cleaned = _clean_cue_text(grp, capitalize_start=prev_ended_by_track.get(track_idx, True))
         if include_speaker_tag:
             cleaned = f"[{speaker}] {cleaned}"
         lines = _wrap_balanced_lines(cleaned, style.max_chars_per_line, style.max_lines)
@@ -419,10 +427,12 @@ def build_subtitle_cues(
 
         dur = max(0.05, end_s - start_s)
         cps = round(len(cleaned) / dur, 2)
+        last_idx_by_track[track_idx] = len(cues)
         cues.append(
             SubtitleCue(
                 cue_index=idx,
                 clip_id=clip.clip_id,
+                track_index=track_idx,
                 speaker_label=speaker,
                 start_seconds=start_s,
                 end_seconds=end_s,
@@ -433,7 +443,7 @@ def build_subtitle_cues(
                 chars_per_second=cps,
             )
         )
-        prev_ended_sentence = bool(_SENTENCE_END_RE.search(cleaned))
+        prev_ended_by_track[track_idx] = bool(_SENTENCE_END_RE.search(cleaned))
 
     return cues
 
@@ -453,7 +463,7 @@ def verify_subtitle_sync(
     max_cps = 0.0
     tol = 0.05
 
-    prev_end: float | None = None
+    prev_end_by_track: dict[int, float] = {}
     for cue in cues:
         max_cps = max(max_cps, cue.chars_per_second)
         if cue.start_seconds < -tol or cue.end_seconds > edm.total_output_seconds + tol or cue.end_seconds <= cue.start_seconds:
@@ -463,12 +473,13 @@ def verify_subtitle_sync(
                 f"out of edited timeline bounds [0, {edm.total_output_seconds:.2f}s]."
             )
 
+        prev_end = prev_end_by_track.get(cue.track_index)
         if prev_end is not None and cue.start_seconds + 0.001 < prev_end:
             overlaps += 1
             issues.append(
-                f"Cue #{cue.cue_index} starts at {cue.start_seconds:.3f}s before previous cue ended ({prev_end:.3f}s)."
+                f"Cue #{cue.cue_index} (track {cue.track_index}) starts at {cue.start_seconds:.3f}s before previous cue ended ({prev_end:.3f}s)."
             )
-        prev_end = cue.end_seconds
+        prev_end_by_track[cue.track_index] = cue.end_seconds
 
         clip = clip_by_id.get(cue.clip_id)
         if clip is not None:

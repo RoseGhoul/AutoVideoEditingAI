@@ -188,6 +188,8 @@ function populateProjectUI(p) {
   $("cfgPreset").value = p.config.creative_preset || "";
   $("cfgSubtitleStyle").value = p.config.subtitle_style || "";
   $("cfgTargetDur").value = p.config.target_duration_seconds || "";
+  $("cfgKeepFull").checked = Boolean(p.config.keep_full_video);
+  $("cfgTargetDur").disabled = Boolean(p.config.keep_full_video);
   $("cfgIntensity").value = p.config.effect_intensity != null ? p.config.effect_intensity : 1.0;
   $("cfgIntensityVal").textContent = p.config.effect_intensity != null ? p.config.effect_intensity.toFixed(2) : "auto";
   $("cfgPersonalProfile").value = p.config.personal_profile_id || "default";
@@ -226,7 +228,8 @@ function renderJobProgress(job) {
 function renderArtifactPaths(r) {
   const items = [
     ["EDM JSON", r.corrected_edm_path || r.edm_path],
-    ["Subtitles (.srt)", r.srt_path],
+    ["Combined Subtitles (.srt)", r.srt_path],
+    ...Object.entries(r.per_track_srt_paths || {}).map(([tIdx, pth]) => [`Track ${tIdx} Subtitles (.srt)`, pth]),
     ["QA Audit Report", r.audit_report_md_path],
     ["Preview MP4", r.preview_mp4_path],
     ["Last Resolve Export", r.last_resolve_project ? `${r.last_resolve_project} / ${r.last_resolve_timeline}` : null],
@@ -455,13 +458,15 @@ function managePolling() {
 }
 
 function gatherConfigFromForm() {
+  const keepFull = $("cfgKeepFull").checked;
   const td = $("cfgTargetDur").value.trim();
   return {
     source_video_path: $("cfgVideo").value.trim(),
     profile_name: $("cfgProfile").value,
     creative_preset: $("cfgPreset").value || null,
     subtitle_style: $("cfgSubtitleStyle").value || null,
-    target_duration_seconds: td ? parseFloat(td) : null,
+    target_duration_seconds: (!keepFull && td) ? parseFloat(td) : null,
+    keep_full_video: keepFull,
     effect_intensity: parseFloat($("cfgIntensity").value),
     user_instruction: $("cfgInstruction").value.trim(),
     personal_profile_id: $("cfgPersonalProfile").value.trim() || "default",
@@ -528,6 +533,12 @@ function wireEvents() {
   $("cfgIntensity").addEventListener("input", (e) => {
     $("cfgIntensityVal").textContent = parseFloat(e.target.value).toFixed(2);
   });
+  $("cfgKeepFull").addEventListener("change", (e) => {
+    $("cfgTargetDur").disabled = e.target.checked;
+  });
+  $("newProjKeepFull").addEventListener("change", (e) => {
+    $("newProjTargetDur").disabled = e.target.checked;
+  });
 
   // New project modal
   const openNew = () => $("newProjectModal").classList.remove("hidden");
@@ -546,6 +557,7 @@ function wireEvents() {
     const video = $("newProjVideo").value.trim();
     if (!name || !video) return showToast("Project name and video path are required.", true);
     try {
+      const keepFull = $("newProjKeepFull").checked;
       const td = $("newProjTargetDur").value.trim();
       const created = await api("/api/projects", {
         method: "POST",
@@ -554,7 +566,8 @@ function wireEvents() {
           config: {
             source_video_path: video,
             profile_name: $("newProjProfile").value || "gameplay",
-            target_duration_seconds: td ? parseFloat(td) : null,
+            target_duration_seconds: (!keepFull && td) ? parseFloat(td) : null,
+            keep_full_video: keepFull,
             track_role_overrides: parseTrackRolesInput($("newProjTrackRoles").value),
             user_instruction: $("newProjInstruction").value.trim(),
           },

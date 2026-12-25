@@ -1,0 +1,30 @@
+{
+	Tools = ordered() {
+		AVE_Subtitle_youtube_clean = TextPlus {
+			CtrlWZoom = false,
+			Inputs = {
+				GlobalOut = Input { Value = 1800, },
+				Width = Input { Value = 1920, },
+				Height = Input { Value = 1080, },
+				Center = Input { Value = { 0.5, 0.1083 }, },
+				StyledText = Input { Value = "AVE Subtitle Template (YouTube Clean)", },
+				Font = Input { Value = "Segoe UI", },
+				Style = Input { Value = "Bold", },
+				Size = Input { Value = 0.0588, },
+				Red1 = Input { Value = 1.0, },
+				Green1 = Input { Value = 1.0, },
+				Blue1 = Input { Value = 1.0, },
+				Enabled2 = Input { Value = 1, },
+				Thickness2 = Input { Value = 0.0625, },
+				Red2 = Input { Value = 0.0, },
+				Green2 = Input { Value = 0.0, },
+				Blue2 = Input { Value = 0.0, },
+				Enabled3 = Input { Value = 1, },
+				Opacity3 = Input { Value = 0.65, },
+				Offset3 = Input { Value = { 0.004, -0.006 }, },
+			},
+			ViewInfo = OperatorInfo { Pos = { 220, 49.5 } },
+		},
+	},
+	ActiveTool = "AVE_Subtitle_youtube_clean"
+}

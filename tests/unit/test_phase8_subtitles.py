@@ -252,12 +252,67 @@ def test_verify_subtitle_sync_catches_cut_crossing_and_overlap(tmp_path: Path) -
     words, _, _ = remap_transcript_to_edm(_make_transcript(tmp_path), edm)
     cues = build_subtitle_cues(words, edm, style)
 
-    # Corrupt cue 0 to cross Clip 1 end (10.0s) and overlap cue 1 (11.0s)
+    # Corrupt cue 0 to cross Clip 1 end (10.0s) and overlap a same-track cue 1 (11.0s)
     bad_cue = cues[0].model_copy(update={"end_seconds": 12.0})
-    res = verify_subtitle_sync([bad_cue, cues[1]], edm, style)
+    same_track_next = cues[1].model_copy(update={"track_index": bad_cue.track_index})
+    res = verify_subtitle_sync([bad_cue, same_track_next], edm, style)
     assert res.is_valid is False
     assert res.overlap_count == 1
     assert res.cut_boundary_crossing_count == 1
+
+    # Simultaneous dialogue across DIFFERENT tracks (e.g. Track 1 HOST + Track 2 TEAMMATE) is valid
+    diff_track_cue = cues[1].model_copy(
+        update={
+            "track_index": bad_cue.track_index + 1,
+            "clip_id": cues[0].clip_id,
+            "start_seconds": cues[0].start_seconds,
+            "end_seconds": cues[0].end_seconds,
+        }
+    )
+    res_multi = verify_subtitle_sync([cues[0], diff_track_cue], edm, style)
+    assert res_multi.is_valid is True
+    assert res_multi.overlap_count == 0
+
+
+@pytest.mark.unit
+def test_multitrack_srt_ass_separation_whisper_norm_and_dark_souls_pack(tmp_path: Path) -> None:
+    import numpy as np
+    from agents.subtitle_designer.exporters import export_ass, export_per_track_srts
+    from agents.subtitle_verifier.gaming_context import build_gaming_context
+    from agents.transcript_analyst.transcriber import (
+        _is_whisper_silence_hallucination,
+        _normalize_audio_for_whisper,
+    )
+
+    # 1) Quiet voice track (-37 dBFS) is peak-normalized cleanly before Whisper
+    quiet = np.array([0.0, 0.05, -0.05, 0.02], dtype=np.float32)
+    boosted = _normalize_audio_for_whisper(quiet)
+    assert float(np.max(np.abs(boosted))) > 0.50
+
+    # 2) Prompt-leak hallucinations are always rejected
+    assert _is_whisper_silence_hallucination("Gaming commentary in Hindi and Hindi.", 1.5, 0.1) is True
+    assert _is_whisper_silence_hallucination("Now remove the aggro or else I will die.", 2.0, 0.1) is False
+
+    # 3) Dark Souls II folder/filename beats casual mentions of Elden Ring
+    ctx = build_gaming_context(
+        source_path=r"D:\YT Vods\DS2\Demon_of_song.mp4",
+        sample_texts=["What is the difference between Elden Ring and Dark Souls?"],
+    )
+    assert ctx.pack_id == "dark_souls"
+    assert "Dark Souls II" in ctx.game_title
+
+    # 4) Multi-track cues export separate per-track SRTs and distinct ASS speaker lanes
+    edm = _make_edm(tmp_path)
+    style = get_subtitle_style("youtube_clean")
+    words, _, _ = remap_transcript_to_edm(_make_transcript(tmp_path), edm)
+    cues = build_subtitle_cues(words, edm, style)
+    per_track = export_per_track_srts(cues, tmp_path, "sub_multi")
+    assert len(per_track) == 2
+    assert all(Path(p).is_file() for p in per_track.values())
+    ass_path = export_ass(cues, style, 1920, 1080, tmp_path / "sub_multi.ass")
+    ass_txt = ass_path.read_text(encoding="utf-8")
+    assert "Style: Speaker2" in ass_txt
+    assert ",Speaker2," in ass_txt
 
 
 @pytest.mark.unit

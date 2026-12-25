@@ -61,6 +61,23 @@ _GAME_PACKS: dict[str, dict[str, object]] = {
             "Spirit Spring", "Evergaol", "Smithing Stone", "Night's Tide", "Day 1", "Day 2",
         ],
     },
+    "dark_souls": {
+        "title": "Dark Souls",
+        "triggers": [
+            "dark souls", "ds1", "ds2", "ds3", "demon of song", "demon_of_song",
+            "shrine of amana", "majula", "drangleic", "estus", "bonfire", "hollow",
+            "fume knight", "sir alonne", "smelter demon", "looking glass knight",
+            "pursuer", "velstadt", "nashandra", "ornstein", "smough", "artorias",
+            "soul level", "human effigy", "lifegem", "fog gate",
+        ],
+        "terms": [
+            "Dark Souls", "Dark Souls 2", "DS2", "Demon of Song", "Shrine of Amana",
+            "Majula", "Drangleic", "Estus", "Estus Flask", "Bonfire", "Hollow",
+            "Human Effigy", "Lifegem", "Fog Gate", "Souls", "Dex", "Faith", "Strength",
+            "Intelligence", "Aggro", "Hitbox", "i-frames", "Grab", "Poison", "Melee",
+            "Staff", "Ring", "TPed", "Fume Knight", "Smelter Demon", "Pursuer",
+        ],
+    },
     "silksong_hollow_knight": {
         "title": "Hollow Knight: Silksong",
         "triggers": ["silksong", "hollow knight", "hornet", "pharloom", "geo", "nail", "charm", "radiance"],
@@ -130,6 +147,15 @@ _PACK_SPECIFIC_REPAIRS: dict[str, list[tuple[re.Pattern[str], str, str]]] = {
         (re.compile(r"\bcomments\b(?=\s+(?:the\s+)?(?:expedition|match|run|it|now|isn't|aren't|won't|button))", re.I), "Commence", "pack_nightreign:Commence"),
         (re.compile(r"\b(press|click|hit)\s+(?:the\s+)?comments\b", re.I), r"\1 Commence", "pack_nightreign:Commence"),
     ],
+    "dark_souls": [
+        (re.compile(r"\bsoul'?s\s+ring\b", re.I), "Dark Souls", "pack_ds:Dark_Souls"),
+        (re.compile(r"\bdark\s+soul'?s?\b", re.I), "Dark Souls", "pack_ds:Dark_Souls"),
+        (re.compile(r"\bdemon\s+of\s+songs?\b", re.I), "Demon of Song", "pack_ds:Demon_of_Song"),
+        (re.compile(r"\bestu[sz]\b", re.I), "Estus", "pack_ds:Estus"),
+        (re.compile(r"\bbon\s+fire\b", re.I), "bonfire", "pack_ds:bonfire"),
+        (re.compile(r"\bremove\s+the\s+agro\b", re.I), "pull the aggro", "pack_ds:aggro"),
+        (re.compile(r"\bdeck'?s\s+increase\b", re.I), "Dex increase", "pack_ds:Dex"),
+    ],
     "silksong_hollow_knight": [
         (re.compile(r"\bsilk\s+song\b", re.I), "Silksong", "pack_silksong:Silksong"),
         (re.compile(r"\bfar\s+loom\b", re.I), "Pharloom", "pack_silksong:Pharloom"),
@@ -154,7 +180,10 @@ def build_gaming_context(
     sample_texts: list[str] | None = None,
 ) -> GameContextProfile:
     """Detect the active game pack(s), harvest Phase 4 OCR glossary, and build Whisper prompt terms."""
-    stem = Path(source_path).stem if source_path else ""
+    path_obj = Path(source_path) if source_path else None
+    stem = path_obj.stem if path_obj else ""
+    parent_name = path_obj.parent.name if path_obj else ""
+    path_blob = f"{parent_name} {stem}".lower().replace("_", " ").replace("-", " ")
     ocr_counts: Counter[str] = Counter()
     ocr_canonical: dict[str, str] = {}
     ocr_timed: list[tuple[float, str]] = []
@@ -172,7 +201,7 @@ def build_gaming_context(
 
     ocr_terms = [ocr_canonical[low] for low, _ in ocr_counts.most_common(30)]
     detection_blob = " ".join(
-        [stem, *ocr_terms, *(sample_texts or [])[:80]]
+        [path_blob, *ocr_terms, *(sample_texts or [])[:80]]
     ).lower()
 
     active_packs: list[str] = []
@@ -180,19 +209,24 @@ def build_gaming_context(
     pack_id = "generic_gaming"
     pack_terms: list[str] = []
 
-    best_hits = 0
+    best_score = 0
     for pid, pdata in _GAME_PACKS.items():
         triggers: list[str] = pdata["triggers"]  # type: ignore[assignment]
-        hit_count = sum(1 for kw in triggers if kw in detection_blob)
-        if hit_count > 0:
+        # Give filename/folder triggers 4x weight so e.g. 'DS2/Demon_of_song.mp4' isn't overridden by a casual mention of Elden Ring
+        path_hits = sum(1 for kw in triggers if kw.replace("_", " ") in path_blob)
+        body_hits = sum(1 for kw in triggers if kw in detection_blob)
+        score = path_hits * 4 + body_hits
+        if score > 0:
             active_packs.append(pid)
             pack_terms.extend(pdata["terms"])  # type: ignore[arg-type]
-            if hit_count > best_hits:
-                best_hits = hit_count
+            if score > best_score:
+                best_score = score
                 pack_id = pid
                 base_title = str(pdata["title"])
                 if "tricephalos" in detection_blob and pid == "nightreign_souls":
                     pack_title = f"{base_title} (Tricephalos Boss Run)"
+                elif ("ds2" in path_blob or "demon of song" in path_blob) and pid == "dark_souls":
+                    pack_title = f"Dark Souls II ({stem})" if stem else "Dark Souls II"
                 else:
                     pack_title = base_title
 

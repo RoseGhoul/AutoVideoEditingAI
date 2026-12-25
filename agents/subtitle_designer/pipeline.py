@@ -12,6 +12,7 @@ from agents.audio_analyst.pipeline import analyze_audio_intelligence
 from agents.subtitle_designer.exporters import (
     export_ass,
     export_fusion_textplus_template,
+    export_per_track_srts,
     export_srt,
 )
 from agents.subtitle_designer.remapper import (
@@ -223,6 +224,7 @@ def generate_subtitles(
     base = f"subtitles_{safe_prof}_{style.name}_{edm.media_id[:10]}_{stamp}"
 
     srt_path = export_srt(cues, exports_dir / f"{base}.srt")
+    per_track_srts = export_per_track_srts(cues, exports_dir, base)
     ass_path = export_ass(cues, style, edm.width, edm.height, exports_dir / f"{base}.ass")
     fusion_tpl_path = export_fusion_textplus_template(
         style,
@@ -261,6 +263,7 @@ def generate_subtitles(
         cues=cues,
         sync_validation=sync_val,
         srt_path=str(srt_path),
+        per_track_srt_paths=per_track_srts,
         ass_path=str(ass_path),
         fusion_template_path=str(fusion_tpl_path),
         resolve_import=resolve_result,

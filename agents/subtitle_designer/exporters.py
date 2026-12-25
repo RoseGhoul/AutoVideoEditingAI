@@ -51,16 +51,35 @@ def _hex_to_rgb_unit(hex_color: str) -> tuple[float, float, float]:
 def export_srt(cues: list[SubtitleCue], output_path: Path) -> Path:
     """Write standard UTF-8 SubRip (.srt) subtitle file."""
     blocks: list[str] = []
-    for cue in cues:
+    for idx, cue in enumerate(cues, start=1):
         body = "\n".join(cue.lines) if cue.lines else cue.text
         blocks.append(
-            f"{cue.cue_index}\n"
+            f"{idx}\n"
             f"{_fmt_srt_time(cue.start_seconds)} --> {_fmt_srt_time(cue.end_seconds)}\n"
             f"{body}\n"
         )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text("\n".join(blocks), encoding="utf-8")
     return output_path
+
+
+def export_per_track_srts(
+    cues: list[SubtitleCue],
+    exports_dir: Path,
+    base_stem: str,
+) -> dict[int, str]:
+    """Export separate per-track .srt files (e.g. Track 1 HOST, Track 2 TEAMMATE) for multi-track editing."""
+    by_track: dict[int, list[SubtitleCue]] = {}
+    for cue in cues:
+        by_track.setdefault(cue.track_index, []).append(cue)
+    if len(by_track) <= 1:
+        return {}
+    out: dict[int, str] = {}
+    for track_idx, track_cues in sorted(by_track.items()):
+        speaker = re.sub(r"[^A-Za-z0-9_-]+", "_", (track_cues[0].speaker_label or f"T{track_idx}"))
+        path = export_srt(track_cues, exports_dir / f"{base_stem}_track{track_idx}_{speaker}.srt")
+        out[track_idx] = str(path)
+    return out
 
 
 def _highlight_ass_line(
@@ -95,11 +114,29 @@ def export_ass(
     height: int,
     output_path: Path,
 ) -> Path:
-    """Write styled Advanced SubStation Alpha (.ass) subtitles with keyword color highlighting."""
+    """Write styled Advanced SubStation Alpha (.ass) subtitles with per-track speaker lanes & keyword highlighting."""
     prim = _hex_to_ass_bgr(style.primary_color_hex)
     hl_bgr = _hex_to_ass_bgr(style.highlight_color_hex, alpha_hex="")
     outl = _hex_to_ass_bgr(style.outline_color_hex)
     back = "&H80000000"
+
+    # Distinct speaker styles & stacked vertical lanes when 2+ audio tracks speak simultaneously
+    distinct_tracks = sorted({c.track_index for c in cues})
+    multi_track = len(distinct_tracks) > 1
+    track_palette = [
+        ("Default", prim, style.margin_v),
+        ("Speaker2", _hex_to_ass_bgr("#7DD3FC"), style.margin_v + int(round(style.font_size * 1.45))),
+        ("Speaker3", _hex_to_ass_bgr("#86EFAC"), style.margin_v + int(round(style.font_size * 2.90))),
+    ]
+    track_style_map: dict[int, str] = {}
+    style_lines: list[str] = []
+    for pos, (st_name, st_col, st_margin_v) in enumerate(track_palette):
+        style_lines.append(
+            f"Style: {st_name},{style.font_family},{style.font_size},{st_col},{st_col},{outl},{back},"
+            f"1,0,0,0,100,100,0,0,1,{style.outline_width:.1f},{style.shadow_depth:.1f},2,60,60,{st_margin_v},1"
+        )
+        if pos < len(distinct_tracks):
+            track_style_map[distinct_tracks[pos]] = st_name
 
     header = [
         "[Script Info]",
@@ -114,8 +151,7 @@ def export_ass(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Default,{style.font_family},{style.font_size},{prim},{prim},{outl},{back},"
-        f"1,0,0,0,100,100,0,0,1,{style.outline_width:.1f},{style.shadow_depth:.1f},2,60,60,{style.margin_v},1",
+        *style_lines,
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -125,8 +161,7 @@ def export_ass(
     for cue in cues:
         raw_lines = cue.lines if cue.lines else [cue.text]
         stripped_text = cue.text.strip()
-        # Style YouTube non-speech expressions ([laughs], [inaudible], [sighs], [gasps], [screams])
-        # in clean italic silver-blue so viewers instantly distinguish them from spoken dialogue
+        cue_style = track_style_map.get(cue.track_index, "Default") if multi_track else "Default"
         if stripped_text.startswith("[") and stripped_text.endswith("]") and len(stripped_text) <= 20:
             ass_text = f"{{\\i1\\b0\\c&HE5D6C8&}}{stripped_text}{{\\r}}"
         else:
@@ -137,7 +172,7 @@ def export_ass(
             ass_text = "\\N".join(styled_lines)
         events.append(
             f"Dialogue: 0,{_fmt_ass_time(cue.start_seconds)},{_fmt_ass_time(cue.end_seconds)},"
-            f"Default,{cue.speaker_label},0,0,0,,{ass_text}"
+            f"{cue_style},{cue.speaker_label},0,0,0,,{ass_text}"
         )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)

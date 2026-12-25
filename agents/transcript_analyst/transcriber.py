@@ -35,10 +35,32 @@ _SILENCE_HALLUCINATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PROMPT_LEAK_RE = re.compile(
+    r"(gaming commentary in (english|hindi)|translated to (natural|non-)?english|"
+    r"context terms:|use accurate gaming terminology)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_audio_for_whisper(samples: np.ndarray) -> np.ndarray:
+    """Peak-normalize quiet microphone/Discord tracks before Whisper so low-level speech isn't dropped."""
+    if samples.size == 0:
+        return samples
+    peak = float(np.max(np.abs(samples)))
+    if peak < 1e-4 or peak >= 0.70:
+        return samples
+    # Cap gain at 12x (~+21.6 dB) so near-silent noise floors are never over-amplified
+    gain = min(12.0, 0.85 / peak)
+    if gain <= 1.15:
+        return samples
+    return np.clip(samples * gain, -1.0, 1.0).astype(np.float32)
+
 
 def _is_whisper_silence_hallucination(text: str, duration_s: float, no_speech_prob: float) -> bool:
     cleaned = text.strip()
     if not cleaned:
+        return True
+    if _PROMPT_LEAK_RE.search(cleaned):
         return True
     if _SILENCE_HALLUCINATION_RE.match(cleaned) and (duration_s < 0.75 or no_speech_prob > 0.45):
         return True
@@ -332,19 +354,22 @@ class WhisperTranscriber:
         beam_size: int | None = None,
         temperature: float = 0.0,
     ) -> tuple[list[TranscriptSegment], str, float]:
+        norm_samples = _normalize_audio_for_whisper(audio_samples)
         vad_params = {
             "threshold": self.cfg.vad_threshold,
             "min_speech_duration_ms": self.cfg.vad_min_speech_duration_ms,
             "min_silence_duration_ms": self.cfg.vad_min_silence_duration_ms,
             "speech_pad_ms": self.cfg.vad_speech_pad_ms,
         }
-        prompt = (custom_prompt or self.cfg.initial_prompt or "").strip()
-        if not prompt:
-            prompt = self.cfg.english_gaming_prompt.strip()
-        if extra_prompt_terms:
-            dedup_terms = [t.strip() for t in extra_prompt_terms if t.strip()][:14]
-            if dedup_terms:
-                prompt = f"{prompt} Context terms: {', '.join(dedup_terms)}.".strip()
+        # Never inject meta-instruction sentences into Whisper's `translate` decoder:
+        # Whisper treats `initial_prompt` as a transcript prefix and echoes it on quiet/Hindi audio.
+        # Keep translate passes prompt-free; on English verbatim pass, supply only compact glossary terms.
+        prompt = ""
+        if task != "translate":
+            if extra_prompt_terms:
+                dedup_terms = [t.strip() for t in extra_prompt_terms if t.strip()][:12]
+                if dedup_terms:
+                    prompt = ", ".join(dedup_terms)
 
         transcribe_kwargs: dict[str, Any] = {
             "task": task,
@@ -354,7 +379,8 @@ class WhisperTranscriber:
             "word_timestamps": self.cfg.word_timestamps,
             "vad_filter": self.cfg.vad_filter,
             "vad_parameters": vad_params if self.cfg.vad_filter else None,
-            "condition_on_previous_text": self.cfg.condition_on_previous_text,
+            # Disable previous-text conditioning to prevent single hallucinations from cascading across 30-60s
+            "condition_on_previous_text": False,
             "no_speech_threshold": self.cfg.no_speech_threshold,
             "compression_ratio_threshold": 2.2,
             "log_prob_threshold": -1.0,
@@ -364,7 +390,7 @@ class WhisperTranscriber:
         if self.cfg.hallucination_silence_threshold > 0 and task != "translate":
             transcribe_kwargs["hallucination_silence_threshold"] = self.cfg.hallucination_silence_threshold
 
-        raw_segments, info = model.transcribe(audio_samples, **transcribe_kwargs)
+        raw_segments, info = model.transcribe(norm_samples, **transcribe_kwargs)
 
         detected_lang = str(getattr(info, "language", "") or "")
         lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)

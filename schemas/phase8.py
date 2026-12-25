@@ -205,6 +205,7 @@ class SubtitleManifest(BaseModel):
     cues: list[SubtitleCue] = Field(default_factory=list)
     sync_validation: SubtitleSyncValidation
     srt_path: str | None = None
+    per_track_srt_paths: dict[int, str] = Field(default_factory=dict)
     ass_path: str | None = None
     fusion_template_path: str | None = None
     resolve_import: ResolveSubtitleImportResult | None = None

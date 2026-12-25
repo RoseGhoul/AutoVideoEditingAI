@@ -53,6 +53,7 @@ class ProjectConfigSpec(BaseModel):
     creative_preset: str | None = None
     subtitle_style: str | None = None
     target_duration_seconds: float | None = Field(default=None, gt=0.0)
+    keep_full_video: bool = False
     effect_intensity: float | None = Field(default=None, ge=0.0, le=1.5)
     user_instruction: str = ""
     personal_profile_id: str = "default"
@@ -99,6 +100,7 @@ class ProjectResultsSummary(BaseModel):
     corrected_edm_path: str | None = None
     audit_report_md_path: str | None = None
     srt_path: str | None = None
+    per_track_srt_paths: dict[int, str] = Field(default_factory=dict)
     preview_mp4_path: str | None = None
     last_resolve_project: str | None = None
     last_resolve_timeline: str | None = None

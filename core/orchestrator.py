@@ -22,12 +22,14 @@ from core.config import AppConfig
 from core.edit_planner import run_rough_cut_pipeline
 from core.highlight_scorer import fusion_cache_path, run_multimodal_fusion
 from core.resource_manager import release_gpu_memory
-from core.timeline_mapper import seconds_to_frame
+from core.timeline_mapper import build_audio_track_plan, frame_to_seconds, seconds_to_frame
+from core.validator import validate_edit_manifest
 from learning.feedback import extract_candidate_features, extract_clip_fallback_features
 from learning.pipeline import record_explicit_feedback
+from preprocessing.pipeline import ingest_media
 from schemas.phase5 import MultimodalFusionManifest
 from schemas.phase6 import EditorialPlanManifest
-from schemas.phase7 import EditDecisionManifest
+from schemas.phase7 import EditDecisionClip, EditDecisionManifest
 from schemas.phase8 import SubtitleManifest
 from schemas.phase9 import CreativePlacementManifest
 from schemas.phase10 import CreativeEditManifest
@@ -502,6 +504,13 @@ class PipelineOrchestrator:
             )
 
         if stage_name == "story_director":
+            if cfg.keep_full_video:
+                summary = "Keep Full Video mode active — preserving 100% of raw recording without cuts or shortening."
+                return (
+                    "Full video preserved (no cuts)",
+                    None,
+                    {"narrative_summary": summary},
+                )
             plan = direct_story(
                 source_path=video_path,
                 config=self.config,
@@ -523,6 +532,83 @@ class PipelineOrchestrator:
             )
 
         if stage_name == "rough_cut":
+            if cfg.keep_full_video:
+                media = ingest_media(
+                    source_path=video_path,
+                    config=self.config,
+                    project_root=self.project_root,
+                    track_role_overrides=overrides,
+                    force=False,
+                )
+                vs = media.video_stream
+                fps_n = vs.fps_num or 30
+                fps_d = vs.fps_den or 1
+                total_frames = max(1, seconds_to_frame(media.duration_seconds, fps_n, fps_d))
+                total_sec = round(frame_to_seconds(total_frames, fps_n, fps_d), 4)
+                full_clip = EditDecisionClip(
+                    clip_id="C0001",
+                    order_index=1,
+                    source_decision_id="FULL_VIDEO",
+                    source_ref_id="FULL_0001",
+                    beat_role="action",
+                    source_start_frame=0,
+                    source_end_frame=total_frames,
+                    source_start_seconds=0.0,
+                    source_end_seconds=total_sec,
+                    output_start_frame=0,
+                    output_end_frame=total_frames,
+                    output_start_seconds=0.0,
+                    output_end_seconds=total_sec,
+                    confidence=1.0,
+                    priority_score=1.0,
+                    do_not_fragment=True,
+                    reason="Keep Full Video mode: 100% uncut source timeline.",
+                )
+                edm = EditDecisionManifest(
+                    created_at=_now_iso(),
+                    media_id=media.media_id,
+                    source_path=media.source_path,
+                    working_video_path=media.working_video_path,
+                    fps_num=fps_n,
+                    fps_den=fps_d,
+                    nominal_fps=round(fps_n / fps_d, 4),
+                    width=vs.width,
+                    height=vs.height,
+                    total_source_frames=total_frames,
+                    source_duration_seconds=media.duration_seconds,
+                    source_start_timecode=vs.start_timecode or "00:00:00:00",
+                    profile_name=cfg.profile_name,
+                    pacing_style="immersive",
+                    director_mode="keep_full_video",
+                    narrative_summary="Keep Full Video mode: 100% uncut recording with subtitles, SFX, and polish.",
+                    audio_tracks=build_audio_track_plan(media),
+                    clips=[full_clip],
+                    total_output_frames=total_frames,
+                    total_output_seconds=total_sec,
+                    compression_ratio=1.0,
+                    cache_dir=media.cache_dir,
+                )
+                val = validate_edit_manifest(edm)
+                edm = edm.model_copy(update={"validation": val})
+                exports_dir = self.config.workspace.exports_dir(self.project_root)
+                exports_dir.mkdir(parents=True, exist_ok=True)
+                edm_out = exports_dir / f"full_uncut_edm_{cfg.profile_name}_{media.media_id[:10]}.json"
+                edm_out.write_text(edm.model_dump_json(indent=2), encoding="utf-8")
+                ctx["edm"] = edm
+                return (
+                    f"1 full uncut clip ({edm.total_output_seconds:.1f}s / 100% kept), valid={val.is_valid}",
+                    str(edm_out),
+                    {
+                        "media_id": edm.media_id,
+                        "source_duration_seconds": edm.source_duration_seconds,
+                        "edited_duration_seconds": edm.total_output_seconds,
+                        "clip_count": 1,
+                        "edm_path": str(edm_out),
+                        "corrected_edm_path": None,
+                        "cache_dir": edm.cache_dir,
+                    },
+                )
+
             edm, report = run_rough_cut_pipeline(
                 source_path=video_path,
                 config=self.config,
@@ -561,13 +647,19 @@ class PipelineOrchestrator:
                 edm_override=ctx.get("edm"),
                 ocr_enabled=ocr_arg,
                 track_role_overrides=overrides,
+                force_transcribe=force,
                 force=force,
             )
             ctx["subtitles"] = sub
+            per_track_msg = f", {len(sub.per_track_srt_paths)} separate track SRTs" if sub.per_track_srt_paths else ""
             return (
-                f"{len(sub.cues)} cues ({sub.style_name}, sync={sub.sync_validation.is_valid})",
+                f"{len(sub.cues)} cues ({sub.style_name}, sync={sub.sync_validation.is_valid}{per_track_msg})",
                 sub.srt_path,
-                {"subtitle_cue_count": len(sub.cues), "srt_path": sub.srt_path},
+                {
+                    "subtitle_cue_count": len(sub.cues),
+                    "srt_path": sub.srt_path,
+                    "per_track_srt_paths": sub.per_track_srt_paths,
+                },
             )
 
         if stage_name == "memes_sfx":
@@ -622,6 +714,7 @@ class PipelineOrchestrator:
                 target_duration_seconds=cfg.target_duration_seconds,
                 auto_fix=cfg.auto_fix_qa,
                 max_iterations=cfg.max_qa_iterations,
+                edm_override=ctx.get("edm"),
                 ocr_enabled=ocr_arg,
                 track_role_overrides=overrides,
                 force=force,

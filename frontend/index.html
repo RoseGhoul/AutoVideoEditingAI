@@ -131,7 +131,12 @@
 
                 <label>
                   <span>Target Duration (sec, optional)</span>
-                  <input type="number" id="cfgTargetDur" min="15" step="15" placeholder="e.g. 600" />
+                  <input type="number" id="cfgTargetDur" min="15" step="15" placeholder="auto (leave blank)" />
+                </label>
+
+                <label class="checkbox-row full-span">
+                  <input type="checkbox" id="cfgKeepFull" />
+                  <span><strong>Keep Full Video (No Shortening)</strong> — keep 100% uncut, add subtitles, SFX &amp; polish only</span>
                 </label>
 
                 <label>
@@ -341,8 +346,12 @@
           <select id="newProjProfile"></select>
         </label>
         <label>
-          <span>Target Duration (sec)</span>
-          <input type="number" id="newProjTargetDur" value="600" min="15" step="15" />
+          <span>Target Duration (sec, optional)</span>
+          <input type="number" id="newProjTargetDur" placeholder="auto (or leave blank)" min="15" step="15" />
+        </label>
+        <label class="checkbox-row full-span">
+          <input type="checkbox" id="newProjKeepFull" />
+          <span><strong>Keep Full Video (No Shortening)</strong> — no cuts, add subtitles, SFX &amp; polish only</span>
         </label>
         <label class="full-span">
           <span>Track Role Overrides (optional)</span>

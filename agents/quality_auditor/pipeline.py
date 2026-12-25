@@ -21,6 +21,7 @@ from agents.transcript_analyst.pipeline import transcribe_media
 from core.config import AppConfig
 from core.edit_planner import run_rough_cut_pipeline
 from core.profile_loader import load_editing_profile
+from schemas.phase7 import EditDecisionManifest
 from schemas.phase11 import QualityAuditManifest
 
 logger = logging.getLogger("ave.qa.pipeline")
@@ -41,6 +42,7 @@ def run_quality_audit_pipeline(
     target_duration_seconds: float | None = None,
     auto_fix: bool = True,
     max_iterations: int = 3,
+    edm_override: EditDecisionManifest | None = None,
     ocr_enabled: bool | None = None,
     track_role_overrides: dict[int, str] | None = None,
     force: bool = False,
@@ -51,16 +53,19 @@ def run_quality_audit_pipeline(
     eff_preset = preset_name or default_creative_preset_for_profile(profile.name)
     preset = get_creative_preset(eff_preset)
 
-    edm, _ = run_rough_cut_pipeline(
-        source_path=source_path,
-        config=config,
-        project_root=project_root,
-        profile_name=profile.name,
-        target_duration_seconds=target_duration_seconds,
-        dry_run=True,
-        ocr_enabled=ocr_enabled,
-        track_role_overrides=track_role_overrides,
-    )
+    if edm_override is not None:
+        edm = edm_override
+    else:
+        edm, _ = run_rough_cut_pipeline(
+            source_path=source_path,
+            config=config,
+            project_root=project_root,
+            profile_name=profile.name,
+            target_duration_seconds=target_duration_seconds,
+            dry_run=True,
+            ocr_enabled=ocr_enabled,
+            track_role_overrides=track_role_overrides,
+        )
     media_cache_dir = Path(edm.cache_dir)
     cache_file = qa_cache_path(media_cache_dir, profile.name, preset.name)
 
